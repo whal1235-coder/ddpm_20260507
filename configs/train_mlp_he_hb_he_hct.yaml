@@ -1,0 +1,51 @@
+seed: 42
+device: cuda
+output_dir: outputs/mlp_ddpm_he_hb_he_hct
+
+data:
+  processed_dir: datasets/processed_he_hb_he_hct
+  info_path: datasets/processed_he_hb_he_hct/info.json
+
+  target:
+    role: target
+    num_train: target_num_train.npy
+    cat_train: target_cat_train.npy
+    num_mask_train: target_num_mask_train.npy
+    cat_mask_train: target_cat_mask_train.npy
+    num_valid: target_num_valid.npy
+    cat_valid: target_cat_valid.npy
+    num_mask_valid: target_num_mask_valid.npy
+    cat_mask_valid: target_cat_mask_valid.npy
+
+model:
+  type: mlp
+  time_embedding_dim: 128
+  hidden_layers:
+    - 128
+    - 128
+  dropout: 0.0
+  activation: relu
+
+diffusion:
+  num_timesteps: 1000
+  scheduler: cosine
+  gaussian_loss_type: mse
+  gaussian_parametrization: eps
+  multinomial_loss_type: vb_stochastic
+  categorical_parametrization: x0
+
+train:
+  batch_size: 4096
+  steps: 30000
+  learning_rate: 0.001
+  weight_decay: 0.0
+  ema_rate: 0.999
+  gradient_clip_norm: 1.0
+  num_workers: 0
+  mixed_precision: false
+
+logging:
+  log_every: 100
+  validate_every: 100
+  checkpoint_every: 1000
+  save_best: true

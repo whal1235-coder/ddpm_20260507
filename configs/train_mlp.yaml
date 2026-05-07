@@ -1,0 +1,65 @@
+seed: 42
+device: cuda
+output_dir: outputs/mlp_ddpm
+
+data:
+  processed_dir: datasets/processed
+  info_path: datasets/processed/info.json
+
+  condition:
+    role: source
+    num_train: source_num_train.npy
+    cat_train: source_cat_train.npy
+    num_mask_train: source_num_mask_train.npy
+    cat_mask_train: source_cat_mask_train.npy
+    num_valid: source_num_valid.npy
+    cat_valid: source_cat_valid.npy
+    num_mask_valid: source_num_mask_valid.npy
+    cat_mask_valid: source_cat_mask_valid.npy
+
+  target:
+    role: target
+    num_train: target_num_train.npy
+    cat_train: target_cat_train.npy
+    num_mask_train: target_num_mask_train.npy
+    cat_mask_train: target_cat_mask_train.npy
+    num_valid: target_num_valid.npy
+    cat_valid: target_cat_valid.npy
+    num_mask_valid: target_num_mask_valid.npy
+    cat_mask_valid: target_cat_mask_valid.npy
+
+model:
+  type: mlp
+  time_embedding_dim: 128
+  hidden_layers:
+    - 2048
+    - 1024
+    - 512
+    - 256
+    - 128
+  dropout: 0.0
+  activation: relu
+
+diffusion:
+  num_timesteps: 10000
+  scheduler: cosine  # Noise schedule for beta_t. TabDDPM uses cosine by default.
+  gaussian_loss_type: mse  # Numerical loss. With eps parametrization, this is MSE(pred_noise, true_noise).
+  gaussian_parametrization: eps  # Numerical model output predicts Gaussian noise epsilon, not clean x0.
+  multinomial_loss_type: vb_stochastic  # Categorical variational-bound loss using one sampled timestep.
+  categorical_parametrization: x0  # Categorical model output predicts clean x0 logits for posterior computation.
+
+train:
+  batch_size: 4096
+  steps: 30000
+  learning_rate: 0.001
+  weight_decay: 0.0
+  ema_rate: 0.999
+  gradient_clip_norm: 1.0
+  num_workers: 0
+  mixed_precision: false
+
+logging:
+  log_every: 100
+  validate_every: 100
+  checkpoint_every: 100
+  save_best: true

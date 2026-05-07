@@ -63,6 +63,7 @@ class MLPDenoiser(nn.Module):
         hidden_layers: Sequence[int],
         dropout: float = 0.0,
         activation: str = "relu",
+        batch_norm: bool = False,
     ) -> None:
         super().__init__()
         if target_dim <= 0:
@@ -78,6 +79,7 @@ class MLPDenoiser(nn.Module):
         self.condition_dim = int(condition_dim)
         self.time_embedding_dim = int(time_embedding_dim)
         self.hidden_layers = [int(width) for width in hidden_layers]
+        self.batch_norm = bool(batch_norm)
         if any(width <= 0 for width in self.hidden_layers):
             raise ValueError("All hidden layer widths must be positive.")
 
@@ -88,6 +90,8 @@ class MLPDenoiser(nn.Module):
         previous_dim = input_dim
         for width in self.hidden_layers:
             layers.append(nn.Linear(previous_dim, width))
+            if self.batch_norm:
+                layers.append(nn.BatchNorm1d(width))
             layers.append(_make_activation(activation))
             if dropout > 0:
                 layers.append(nn.Dropout(dropout))

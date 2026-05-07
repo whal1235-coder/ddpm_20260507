@@ -174,6 +174,7 @@ def _build_model_stack(
         hidden_layers=model_config["hidden_layers"],
         dropout=float(model_config.get("dropout", 0.0)),
         activation=str(model_config.get("activation", "relu")),
+        batch_norm=bool(model_config.get("batch_norm", False)),
     )
     diffusion_config = config["diffusion"]
     diffusion = ConditionalGaussianMultinomialDiffusion(

@@ -27,6 +27,7 @@ model:
     - 2048
   dropout: 0.0
   activation: relu
+  batch_norm: true
 
 diffusion:
   num_timesteps: 1000

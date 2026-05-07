@@ -8,19 +8,16 @@ from typing import Any
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torch import Tensor
 
 from ddpm_knhanes.diffusion.schedules import get_named_beta_schedule
 from ddpm_knhanes.diffusion.utils import (
     LOG_EPS,
     extract,
-    index_to_log_onehot,
     log_1_min_a,
     log_add_exp,
-    log_onehot_to_index,
-    mean_flat,
     normal_kl,
-    sliced_logsumexp,
 )
 
 
@@ -159,19 +156,203 @@ class ConditionalGaussianMultinomialDiffusion(nn.Module):
             log_1_min_a(log_cumprod_alpha),
         )
 
+        self._cat_group_specs: tuple[tuple[str, int], ...] = ()
         if self.target_n_cat_features > 0:
             expanded = np.concatenate(
                 [np.repeat(size, size) for size in self.target_category_sizes]
             )
             offsets = np.append([0], np.cumsum(self.target_category_sizes))
+            feature_index_expanded = np.concatenate(
+                [
+                    np.full(int(size), feature_index, dtype=np.int64)
+                    for feature_index, size in enumerate(self.target_category_sizes)
+                ]
+            )
         else:
             expanded = np.array([], dtype=np.int64)
             offsets = np.array([0], dtype=np.int64)
+            feature_index_expanded = np.array([], dtype=np.int64)
+        self.register_buffer(
+            "cat_class_sizes",
+            torch.tensor(self.target_category_sizes, dtype=torch.long),
+        )
         self.register_buffer(
             "num_classes_expanded",
             torch.tensor(expanded, dtype=torch.float32),
         )
+        self.register_buffer(
+            "cat_feature_index_expanded",
+            torch.tensor(feature_index_expanded, dtype=torch.long),
+        )
         self.register_buffer("cat_offsets", torch.tensor(offsets, dtype=torch.long))
+        self._register_categorical_groups(offsets)
+
+    def _register_categorical_groups(self, offsets: np.ndarray) -> None:
+        """Build padded cardinality groups for categorical vector operations."""
+        if self.target_n_cat_features == 0:
+            return
+
+        specs: list[tuple[str, int]] = []
+        bucket_sizes = (4, 8, 16, 32, 64)
+        for bucket_size in bucket_sizes:
+            feature_indices = np.array(
+                [
+                    index
+                    for index, size in enumerate(self.target_category_sizes.tolist())
+                    if self._bucket_size(int(size)) == bucket_size
+                ],
+                dtype=np.int64,
+            )
+            if feature_indices.size == 0:
+                continue
+
+            flat_indices = np.zeros(
+                (feature_indices.size, bucket_size),
+                dtype=np.int64,
+            )
+            class_mask = np.zeros(
+                (feature_indices.size, bucket_size),
+                dtype=np.bool_,
+            )
+            for row, feature_index in enumerate(feature_indices.tolist()):
+                size = int(self.target_category_sizes[feature_index])
+                start = int(offsets[feature_index])
+                flat_indices[row, :size] = np.arange(start, start + size)
+                class_mask[row, :size] = True
+
+            group_name = f"cat_group_{bucket_size}"
+            self.register_buffer(
+                f"{group_name}_feature_indices",
+                torch.tensor(feature_indices, dtype=torch.long),
+            )
+            self.register_buffer(
+                f"{group_name}_flat_indices",
+                torch.tensor(flat_indices, dtype=torch.long),
+            )
+            self.register_buffer(
+                f"{group_name}_class_mask",
+                torch.tensor(class_mask, dtype=torch.bool),
+            )
+            specs.append((group_name, bucket_size))
+
+        self._cat_group_specs = tuple(specs)
+
+    @staticmethod
+    def _bucket_size(size: int) -> int:
+        if size <= 4:
+            return 4
+        if size <= 8:
+            return 8
+        if size <= 16:
+            return 16
+        if size <= 32:
+            return 32
+        if size <= 64:
+            return 64
+        raise ValueError(
+            "Categorical grouping currently supports up to 64 classes per feature."
+        )
+
+    def _iter_cat_groups(self):
+        for group_name, bucket_size in self._cat_group_specs:
+            yield (
+                bucket_size,
+                getattr(self, f"{group_name}_feature_indices"),
+                getattr(self, f"{group_name}_flat_indices"),
+                getattr(self, f"{group_name}_class_mask"),
+            )
+
+    @staticmethod
+    def _gather_cat_group(
+        values: Tensor,
+        flat_indices: Tensor,
+        class_mask: Tensor,
+        *,
+        fill_value: float,
+    ) -> Tensor:
+        batch_size = int(values.shape[0])
+        grouped = values.index_select(1, flat_indices.reshape(-1)).reshape(
+            batch_size,
+            int(flat_indices.shape[0]),
+            int(flat_indices.shape[1]),
+        )
+        return torch.where(
+            class_mask.unsqueeze(0),
+            grouped,
+            grouped.new_full((), fill_value),
+        )
+
+    @staticmethod
+    def _scatter_cat_group(
+        output: Tensor,
+        grouped_values: Tensor,
+        flat_indices: Tensor,
+        class_mask: Tensor,
+    ) -> None:
+        output[:, flat_indices[class_mask]] = grouped_values[:, class_mask]
+
+    def _index_to_log_onehot(self, indices: Tensor) -> Tensor:
+        if indices.ndim != 2:
+            raise ValueError("target_cat must have shape (batch, n_cat).")
+        if indices.shape[1] != self.target_n_cat_features:
+            raise ValueError(
+                f"Expected {self.target_n_cat_features} categorical features, "
+                f"got {indices.shape[1]}."
+            )
+
+        output = torch.empty(
+            (indices.shape[0], self.target_cat_dim),
+            device=indices.device,
+            dtype=torch.float32,
+        )
+        for bucket_size, feature_indices, flat_indices, class_mask in self._iter_cat_groups():
+            values = indices.index_select(1, feature_indices).long()
+            onehot = F.one_hot(values, num_classes=bucket_size).to(dtype=torch.float32)
+            log_onehot = torch.log(onehot.clamp(min=LOG_EPS))
+            self._scatter_cat_group(output, log_onehot, flat_indices, class_mask)
+        return output
+
+    def _log_onehot_to_index(self, log_x: Tensor) -> Tensor:
+        output = torch.empty(
+            (log_x.shape[0], self.target_n_cat_features),
+            device=log_x.device,
+            dtype=torch.long,
+        )
+        for _, feature_indices, flat_indices, class_mask in self._iter_cat_groups():
+            grouped = self._gather_cat_group(
+                log_x,
+                flat_indices,
+                class_mask,
+                fill_value=float("-inf"),
+            )
+            output[:, feature_indices] = grouped.argmax(dim=2)
+        return output
+
+    def _categorical_log_softmax(self, logits: Tensor) -> Tensor:
+        output = torch.empty_like(logits)
+        for _, _, flat_indices, class_mask in self._iter_cat_groups():
+            grouped = self._gather_cat_group(
+                logits,
+                flat_indices,
+                class_mask,
+                fill_value=float("-inf"),
+            )
+            log_probs = torch.log_softmax(grouped, dim=2)
+            self._scatter_cat_group(output, log_probs, flat_indices, class_mask)
+        return output
+
+    def _categorical_sliced_logsumexp(self, values: Tensor) -> Tensor:
+        output = torch.empty_like(values)
+        for _, _, flat_indices, class_mask in self._iter_cat_groups():
+            grouped = self._gather_cat_group(
+                values,
+                flat_indices,
+                class_mask,
+                fill_value=float("-inf"),
+            )
+            logsumexp = grouped.logsumexp(dim=2, keepdim=True).expand_as(grouped)
+            self._scatter_cat_group(output, logsumexp, flat_indices, class_mask)
+        return output
 
     def mixed_loss(
         self,
@@ -215,10 +396,7 @@ class ConditionalGaussianMultinomialDiffusion(nn.Module):
                         "target_cat contains -1 values marked valid by target_cat_mask."
                     )
             target_cat = self._safe_categorical_targets(target_cat)
-            log_cat_start = index_to_log_onehot(
-                target_cat,
-                self.target_category_sizes,
-            ).to(device=device)
+            log_cat_start = self._index_to_log_onehot(target_cat).to(device=device)
             noisy_cat = self.multinomial_q_sample(log_cat_start, timesteps)
             if target_cat_mask is not None:
                 noisy_cat = self._apply_missing_categorical_uniform(
@@ -366,7 +544,7 @@ class ConditionalGaussianMultinomialDiffusion(nn.Module):
 
         output = {"num": num}
         if self.target_n_cat_features > 0:
-            output["cat"] = log_onehot_to_index(log_cat, self.target_category_sizes)
+            output["cat"] = self._log_onehot_to_index(log_cat)
         else:
             output["cat"] = torch.empty((batch_size, 0), device=device, dtype=torch.long)
         return output
@@ -457,10 +635,7 @@ class ConditionalGaussianMultinomialDiffusion(nn.Module):
         raise NotImplementedError(self.categorical_parametrization)
 
     def predict_categorical_start(self, model_out: Tensor) -> Tensor:
-        log_pred = torch.empty_like(model_out)
-        for start, end in zip(self.cat_offsets[:-1].tolist(), self.cat_offsets[1:].tolist()):
-            log_pred[:, start:end] = torch.log_softmax(model_out[:, start:end], dim=1)
-        return log_pred
+        return self._categorical_log_softmax(model_out)
 
     def multinomial_q_posterior(
         self,
@@ -483,17 +658,24 @@ class ConditionalGaussianMultinomialDiffusion(nn.Module):
             log_x_t,
             timesteps,
         )
-        return unnormalized - sliced_logsumexp(unnormalized, self.cat_offsets)
+        return unnormalized - self._categorical_sliced_logsumexp(unnormalized)
 
     def log_sample_categorical(self, logits: Tensor) -> Tensor:
-        samples = []
-        for start, end in zip(self.cat_offsets[:-1].tolist(), self.cat_offsets[1:].tolist()):
-            feature_logits = logits[:, start:end]
-            uniform = torch.rand_like(feature_logits)
+        output = torch.empty_like(logits)
+        for bucket_size, _, flat_indices, class_mask in self._iter_cat_groups():
+            grouped_logits = self._gather_cat_group(
+                logits,
+                flat_indices,
+                class_mask,
+                fill_value=float("-inf"),
+            )
+            uniform = torch.rand_like(grouped_logits)
             gumbel = -torch.log(-torch.log(uniform + LOG_EPS) + LOG_EPS)
-            samples.append((feature_logits + gumbel).argmax(dim=1, keepdim=True))
-        sampled = torch.cat(samples, dim=1)
-        return index_to_log_onehot(sampled, self.target_category_sizes).to(logits.device)
+            sampled = (grouped_logits + gumbel).argmax(dim=2)
+            onehot = F.one_hot(sampled, num_classes=bucket_size).to(dtype=logits.dtype)
+            log_onehot = torch.log(onehot.clamp(min=LOG_EPS))
+            self._scatter_cat_group(output, log_onehot, flat_indices, class_mask)
+        return output
 
     def _gaussian_loss(
         self,
@@ -546,16 +728,43 @@ class ConditionalGaussianMultinomialDiffusion(nn.Module):
         log_true = self.multinomial_q_posterior(log_x_start, log_x_t, timesteps)
         log_model = self.multinomial_p_pred(model_out, log_x_t, timesteps)
 
-        feature_losses = []
-        for start, end in zip(self.cat_offsets[:-1].tolist(), self.cat_offsets[1:].tolist()):
-            true_slice = log_true[:, start:end]
-            model_slice = log_model[:, start:end]
-            start_slice = log_x_start[:, start:end]
-            kl = (true_slice.exp() * (true_slice - model_slice)).sum(dim=1)
-            decoder_nll = -(start_slice.exp() * model_slice).sum(dim=1)
-            feature_losses.append(torch.where(timesteps == 0, decoder_nll, kl))
+        per_feature = torch.empty(
+            (model_out.shape[0], self.target_n_cat_features),
+            device=model_out.device,
+            dtype=model_out.dtype,
+        )
+        for _, feature_indices, flat_indices, class_mask in self._iter_cat_groups():
+            valid = class_mask.unsqueeze(0)
+            true_group = self._gather_cat_group(
+                log_true,
+                flat_indices,
+                class_mask,
+                fill_value=0.0,
+            )
+            model_group = self._gather_cat_group(
+                log_model,
+                flat_indices,
+                class_mask,
+                fill_value=0.0,
+            )
+            start_group = self._gather_cat_group(
+                log_x_start,
+                flat_indices,
+                class_mask,
+                fill_value=0.0,
+            )
+            true_prob = true_group.exp().masked_fill(~valid, 0.0)
+            start_prob = start_group.exp().masked_fill(~valid, 0.0)
+            log_diff = (true_group - model_group).masked_fill(~valid, 0.0)
+            model_group = model_group.masked_fill(~valid, 0.0)
+            kl = (true_prob * log_diff).sum(dim=2)
+            decoder_nll = -(start_prob * model_group).sum(dim=2)
+            per_feature[:, feature_indices] = torch.where(
+                timesteps.view(-1, 1) == 0,
+                decoder_nll,
+                kl,
+            )
 
-        per_feature = torch.stack(feature_losses, dim=1)
         # Reference TabDDPM estimates the summed categorical VB term by dividing
         # the sampled-timestep loss by p(t). We sample t uniformly, so p(t)=1/T.
         timestep_prob = per_feature.new_full(
@@ -587,11 +796,8 @@ class ConditionalGaussianMultinomialDiffusion(nn.Module):
                 f"got {target_cat.shape[1]}."
             )
         safe = target_cat.long().clamp_min(0)
-        for index, size in enumerate(self.target_category_sizes.tolist()):
-            if torch.any(safe[:, index] >= int(size)):
-                raise ValueError(
-                    f"target_cat feature {index} contains values >= {int(size)}."
-                )
+        if torch.any(safe >= self.cat_class_sizes.view(1, -1)):
+            raise ValueError("target_cat contains values outside configured class ranges.")
         return safe
 
     def _validate_num(self, target_num: Tensor | None) -> Tensor:
@@ -616,20 +822,11 @@ class ConditionalGaussianMultinomialDiffusion(nn.Module):
             raise ValueError(
                 "target_cat_mask must have shape (batch, target_n_cat_features)."
             )
-        output = log_cat.clone()
-        for index, (start, end) in enumerate(
-            zip(self.cat_offsets[:-1].tolist(), self.cat_offsets[1:].tolist())
-        ):
-            missing = ~cat_mask[:, index]
-            if missing.any():
-                output[missing, start:end] = -torch.log(
-                    torch.tensor(
-                        end - start,
-                        device=log_cat.device,
-                        dtype=log_cat.dtype,
-                    )
-                )
-        return output
+        class_missing = ~cat_mask.index_select(1, self.cat_feature_index_expanded)
+        uniform_log_prob = -torch.log(
+            self.num_classes_expanded.to(device=log_cat.device, dtype=log_cat.dtype)
+        )
+        return torch.where(class_missing, uniform_log_prob.view(1, -1), log_cat)
 
     def _call_denoise_fn(
         self,

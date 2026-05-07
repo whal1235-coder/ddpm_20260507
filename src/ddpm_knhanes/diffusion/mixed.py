@@ -188,54 +188,43 @@ class ConditionalGaussianMultinomialDiffusion(nn.Module):
         self._register_categorical_groups(offsets)
 
     def _register_categorical_groups(self, offsets: np.ndarray) -> None:
-        """Build padded cardinality groups for categorical vector operations."""
+        """Build one padded categorical group for vectorized operations."""
         if self.target_n_cat_features == 0:
             return
 
-        specs: list[tuple[str, int]] = []
-        bucket_sizes = (4, 8, 16, 32, 64)
-        for bucket_size in bucket_sizes:
-            feature_indices = np.array(
-                [
-                    index
-                    for index, size in enumerate(self.target_category_sizes.tolist())
-                    if self._bucket_size(int(size)) == bucket_size
-                ],
-                dtype=np.int64,
+        bucket_size = int(self.target_category_sizes.max())
+        if bucket_size > 64:
+            raise ValueError(
+                "Categorical grouping currently supports up to 64 classes per feature."
             )
-            if feature_indices.size == 0:
-                continue
+        feature_indices = np.arange(self.target_n_cat_features, dtype=np.int64)
+        flat_indices = np.zeros(
+            (self.target_n_cat_features, bucket_size),
+            dtype=np.int64,
+        )
+        class_mask = np.zeros(
+            (self.target_n_cat_features, bucket_size),
+            dtype=np.bool_,
+        )
+        for row, size in enumerate(self.target_category_sizes.tolist()):
+            start = int(offsets[row])
+            flat_indices[row, : int(size)] = np.arange(start, start + int(size))
+            class_mask[row, : int(size)] = True
 
-            flat_indices = np.zeros(
-                (feature_indices.size, bucket_size),
-                dtype=np.int64,
-            )
-            class_mask = np.zeros(
-                (feature_indices.size, bucket_size),
-                dtype=np.bool_,
-            )
-            for row, feature_index in enumerate(feature_indices.tolist()):
-                size = int(self.target_category_sizes[feature_index])
-                start = int(offsets[feature_index])
-                flat_indices[row, :size] = np.arange(start, start + size)
-                class_mask[row, :size] = True
-
-            group_name = f"cat_group_{bucket_size}"
-            self.register_buffer(
-                f"{group_name}_feature_indices",
-                torch.tensor(feature_indices, dtype=torch.long),
-            )
-            self.register_buffer(
-                f"{group_name}_flat_indices",
-                torch.tensor(flat_indices, dtype=torch.long),
-            )
-            self.register_buffer(
-                f"{group_name}_class_mask",
-                torch.tensor(class_mask, dtype=torch.bool),
-            )
-            specs.append((group_name, bucket_size))
-
-        self._cat_group_specs = tuple(specs)
+        group_name = "cat_group_all"
+        self.register_buffer(
+            f"{group_name}_feature_indices",
+            torch.tensor(feature_indices, dtype=torch.long),
+        )
+        self.register_buffer(
+            f"{group_name}_flat_indices",
+            torch.tensor(flat_indices, dtype=torch.long),
+        )
+        self.register_buffer(
+            f"{group_name}_class_mask",
+            torch.tensor(class_mask, dtype=torch.bool),
+        )
+        self._cat_group_specs = ((group_name, bucket_size),)
 
     @staticmethod
     def _bucket_size(size: int) -> int:

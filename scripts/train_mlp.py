@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import random
 import shutil
 from pathlib import Path
@@ -11,29 +12,48 @@ from typing import Any
 
 import numpy as np
 import torch
+import torch.distributed as dist
+from torch.nn.parallel import DistributedDataParallel
 
 from ddpm_knhanes.config import load_config
 from ddpm_knhanes.diffusion import ConditionalGaussianMultinomialDiffusion
-from ddpm_knhanes.models import MLPDenoiser, TabularValueEncoder
+from ddpm_knhanes.models import MLPDenoiser, TabularValueEncoder, TransformerDenoiser
 from ddpm_knhanes.training import MLPDDPMTrainer, create_conditional_dataloader
 
 
 def main() -> None:
     args = _parse_args()
+    distributed = _is_distributed_launch()
+    rank = _distributed_rank() if distributed else 0
+    local_rank = _distributed_local_rank() if distributed else 0
+    world_size = _distributed_world_size() if distributed else 1
+    if distributed:
+        _init_distributed(local_rank)
+
     config_path = Path(args.config)
     config = load_config(config_path)
     _apply_overrides(config, args)
 
     seed = int(config.get("seed", 42))
     _set_seed(seed)
-    device = _resolve_device(str(config.get("device", "cuda")))
+    device = _resolve_device(str(config.get("device", "cuda")), local_rank if distributed else None)
 
     output_dir = Path(str(config["output_dir"]))
-    output_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(config_path, output_dir / "train_mlp.yaml")
+    if rank == 0:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(config_path, output_dir / config_path.name)
+    if distributed:
+        _distributed_barrier(local_rank)
 
     info = _load_info(config)
     source_encoder, diffusion = _build_model_stack(config, info)
+    diffusion = diffusion.to(device)
+    if distributed:
+        diffusion.denoise_fn = DistributedDataParallel(
+            diffusion.denoise_fn,
+            device_ids=[local_rank] if device.type == "cuda" else None,
+            output_device=local_rank if device.type == "cuda" else None,
+        )
     optimizer = torch.optim.AdamW(
         diffusion.denoise_fn.parameters(),
         lr=float(config["train"]["learning_rate"]),
@@ -47,6 +67,9 @@ def main() -> None:
         shuffle=True,
         num_workers=int(config["train"].get("num_workers", 0)),
         seed=seed,
+        distributed=distributed,
+        rank=rank,
+        world_size=world_size,
     )
     valid_loader = create_conditional_dataloader(
         config,
@@ -55,6 +78,9 @@ def main() -> None:
         shuffle=False,
         num_workers=int(config["train"].get("num_workers", 0)),
         seed=seed,
+        distributed=distributed,
+        rank=rank,
+        world_size=world_size,
     )
 
     trainer = MLPDDPMTrainer(
@@ -74,16 +100,26 @@ def main() -> None:
         validate_every=int(config["logging"].get("validate_every", 1000)),
         checkpoint_every=int(config["logging"].get("checkpoint_every", 5000)),
         save_best=bool(config["logging"].get("save_best", True)),
+        distributed=distributed,
+        rank=rank,
+        world_size=world_size,
     )
 
-    print(
-        "training setup: "
-        f"device={device}, steps={config['train']['steps']}, "
-        f"batch_size={config['train']['batch_size']}, "
-        f"target_dim={diffusion.target_dim}, "
-        f"condition_dim={source_encoder.output_dim if source_encoder is not None else 0}"
-    )
-    trainer.fit()
+    if rank == 0:
+        print(
+            "training setup: "
+            f"device={device}, steps={config['train']['steps']}, "
+            f"batch_size_per_process={config['train']['batch_size']}, "
+            f"world_size={world_size}, "
+            f"global_batch_size={int(config['train']['batch_size']) * world_size}, "
+            f"target_dim={diffusion.target_dim}, "
+            f"condition_dim={source_encoder.output_dim if source_encoder is not None else 0}"
+        )
+    try:
+        trainer.fit()
+    finally:
+        if distributed:
+            dist.destroy_process_group()
 
 
 def _parse_args() -> argparse.Namespace:
@@ -149,33 +185,56 @@ def _build_model_stack(
     target_role = str(config["data"]["target"]["role"])
     target_info = info["roles"][target_role]
 
+    model_config = config["model"]
+    model_type = str(model_config.get("type", "mlp")).lower()
     source_encoder = None
     condition_dim = 0
     condition_config = config["data"].get("condition")
+    source_info = None
     if condition_config is not None:
         condition_role = str(condition_config["role"])
         source_info = info["roles"][condition_role]
-        source_encoder = TabularValueEncoder(
-            role=condition_role,
-            n_num_features=len(source_info["numerical_features"]),
-            category_sizes=source_info["category_sizes"],
-        )
-        condition_dim = source_encoder.output_dim
+        if model_type == "mlp":
+            source_encoder = TabularValueEncoder(
+                role=condition_role,
+                n_num_features=len(source_info["numerical_features"]),
+                category_sizes=source_info["category_sizes"],
+            )
+            condition_dim = source_encoder.output_dim
 
     target_n_num = len(target_info["numerical_features"])
     target_category_sizes = target_info["category_sizes"]
     target_dim = target_n_num + sum(target_category_sizes)
 
-    model_config = config["model"]
-    denoise_fn = MLPDenoiser(
-        target_dim=target_dim,
-        condition_dim=condition_dim,
-        time_embedding_dim=int(model_config["time_embedding_dim"]),
-        hidden_layers=model_config["hidden_layers"],
-        dropout=float(model_config.get("dropout", 0.0)),
-        activation=str(model_config.get("activation", "relu")),
-        batch_norm=bool(model_config.get("batch_norm", False)),
-    )
+    if model_type == "mlp":
+        denoise_fn = MLPDenoiser(
+            target_dim=target_dim,
+            condition_dim=condition_dim,
+            time_embedding_dim=int(model_config["time_embedding_dim"]),
+            hidden_layers=model_config["hidden_layers"],
+            dropout=float(model_config.get("dropout", 0.0)),
+            activation=str(model_config.get("activation", "relu")),
+            batch_norm=bool(model_config.get("batch_norm", False)),
+        )
+    elif model_type == "transformer":
+        denoise_fn = TransformerDenoiser(
+            source_n_num_features=(
+                0 if source_info is None else len(source_info["numerical_features"])
+            ),
+            source_category_sizes=(
+                [] if source_info is None else source_info["category_sizes"]
+            ),
+            target_n_num_features=target_n_num,
+            target_category_sizes=target_category_sizes,
+            d_model=int(model_config["d_model"]),
+            n_heads=int(model_config["n_heads"]),
+            n_layers=int(model_config["n_layers"]),
+            dim_feedforward=int(model_config["dim_feedforward"]),
+            dropout=float(model_config.get("dropout", 0.0)),
+            activation=str(model_config.get("activation", "gelu")),
+        )
+    else:
+        raise ValueError(f"Unsupported model.type: {model_type}")
     diffusion_config = config["diffusion"]
     diffusion = ConditionalGaussianMultinomialDiffusion(
         target_n_num_features=target_n_num,
@@ -193,10 +252,12 @@ def _build_model_stack(
     return source_encoder, diffusion
 
 
-def _resolve_device(requested: str) -> torch.device:
+def _resolve_device(requested: str, local_rank: int | None = None) -> torch.device:
     if requested.startswith("cuda") and not torch.cuda.is_available():
         print("CUDA requested but unavailable; falling back to CPU.")
         return torch.device("cpu")
+    if local_rank is not None and requested.startswith("cuda"):
+        return torch.device(f"cuda:{local_rank}")
     return torch.device(requested)
 
 
@@ -206,6 +267,40 @@ def _set_seed(seed: int) -> None:
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
+
+
+def _is_distributed_launch() -> bool:
+    return int(os.environ.get("WORLD_SIZE", "1")) > 1
+
+
+def _distributed_rank() -> int:
+    return int(os.environ.get("RANK", "0"))
+
+
+def _distributed_local_rank() -> int:
+    return int(os.environ.get("LOCAL_RANK", "0"))
+
+
+def _distributed_world_size() -> int:
+    return int(os.environ.get("WORLD_SIZE", "1"))
+
+
+def _init_distributed(local_rank: int) -> None:
+    if torch.cuda.is_available():
+        torch.cuda.set_device(local_rank)
+        dist.init_process_group(
+            backend="nccl",
+            device_id=torch.device(f"cuda:{local_rank}"),
+        )
+    else:
+        dist.init_process_group(backend="gloo")
+
+
+def _distributed_barrier(local_rank: int) -> None:
+    if torch.cuda.is_available():
+        dist.barrier(device_ids=[local_rank])
+    else:
+        dist.barrier()
 
 
 if __name__ == "__main__":

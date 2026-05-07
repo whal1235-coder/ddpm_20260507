@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 from torch import Tensor
 from torch.amp import GradScaler, autocast
@@ -40,6 +41,9 @@ class MLPDDPMTrainer:
         validate_every: int,
         checkpoint_every: int,
         save_best: bool,
+        distributed: bool = False,
+        rank: int = 0,
+        world_size: int = 1,
     ) -> None:
         if steps <= 0:
             raise ValueError("steps must be positive.")
@@ -47,6 +51,7 @@ class MLPDDPMTrainer:
             raise ValueError("ema_rate must be in [0, 1).")
 
         self.diffusion = diffusion.to(device)
+        self.denoise_model = _unwrap_ddp(self.diffusion.denoise_fn)
         self.source_encoder = source_encoder.to(device) if source_encoder is not None else None
         self.optimizer = optimizer
         self.train_loader = train_loader
@@ -62,13 +67,18 @@ class MLPDDPMTrainer:
         self.validate_every = max(1, int(validate_every))
         self.checkpoint_every = max(1, int(checkpoint_every))
         self.save_best = bool(save_best)
+        self.distributed = bool(distributed)
+        self.rank = int(rank)
+        self.world_size = int(world_size)
+        self.is_main_process = self.rank == 0
         self.scaler = GradScaler("cuda", enabled=self.use_mixed_precision)
-        self.ema_model = copy.deepcopy(self.diffusion.denoise_fn).to(device)
+        self.ema_model = copy.deepcopy(self.denoise_model).to(device)
         self.ema_model.eval()
         for parameter in self.ema_model.parameters():
             parameter.requires_grad_(False)
         self.best_valid_loss = float("inf")
-        self.output_dir.mkdir(parents=True, exist_ok=True)
+        if self.is_main_process:
+            self.output_dir.mkdir(parents=True, exist_ok=True)
         self.metrics_path = self.output_dir / "metrics.csv"
         self._ensure_metrics_header()
 
@@ -91,23 +101,26 @@ class MLPDDPMTrainer:
                 }
                 running.clear()
                 running_count = 0
-                self._log_metrics(step, "train", averaged)
-                print(_format_metrics(step, "train", averaged))
+                if self.is_main_process:
+                    self._log_metrics(step, "train", averaged)
+                    print(_format_metrics(step, "train", averaged))
 
             if self.valid_loader is not None and step % self.validate_every == 0:
                 valid_metrics = self.validate()
-                self._log_metrics(step, "valid", valid_metrics)
-                print(_format_metrics(step, "valid", valid_metrics))
-                valid_loss = valid_metrics["loss"]
-                if valid_loss < self.best_valid_loss:
-                    self.best_valid_loss = valid_loss
-                    if self.save_best:
-                        self.save_checkpoint(step, self.output_dir / "checkpoint_best.pt")
+                if self.is_main_process:
+                    self._log_metrics(step, "valid", valid_metrics)
+                    print(_format_metrics(step, "valid", valid_metrics))
+                    valid_loss = valid_metrics["loss"]
+                    if valid_loss < self.best_valid_loss:
+                        self.best_valid_loss = valid_loss
+                        if self.save_best:
+                            self.save_checkpoint(step, self.output_dir / "checkpoint_best.pt")
 
-            if step % self.checkpoint_every == 0:
+            if self.is_main_process and step % self.checkpoint_every == 0:
                 self.save_checkpoint(step, self.output_dir / "checkpoint_latest.pt")
 
-        self.save_checkpoint(self.steps, self.output_dir / "checkpoint_latest.pt")
+        if self.is_main_process:
+            self.save_checkpoint(self.steps, self.output_dir / "checkpoint_latest.pt")
 
     def train_step(self, batch: dict[str, Tensor]) -> dict[str, float]:
         self.diffusion.train()
@@ -116,6 +129,7 @@ class MLPDDPMTrainer:
         self.optimizer.zero_grad(set_to_none=True)
         with torch.no_grad():
             condition = self._encode_condition(batch)
+        model_kwargs = self._build_model_kwargs(batch)
 
         with autocast("cuda", enabled=self.use_mixed_precision):
             losses = self.diffusion.mixed_loss(
@@ -124,6 +138,7 @@ class MLPDDPMTrainer:
                 target_num_mask=batch["target_num_mask"],
                 target_cat_mask=batch["target_cat_mask"],
                 condition=condition,
+                model_kwargs=model_kwargs,
             )
             loss = losses["loss"]
 
@@ -131,14 +146,16 @@ class MLPDDPMTrainer:
         if self.gradient_clip_norm is not None and self.gradient_clip_norm > 0:
             self.scaler.unscale_(self.optimizer)
             nn.utils.clip_grad_norm_(
-                self.diffusion.denoise_fn.parameters(),
+                self.denoise_model.parameters(),
                 self.gradient_clip_norm,
             )
         self.scaler.step(self.optimizer)
         self.scaler.update()
         self._update_ema()
 
-        return {key: float(value.detach().cpu()) for key, value in losses.items()}
+        metrics = {key: value.detach().float() for key, value in losses.items()}
+        metrics = _all_reduce_mean(metrics, self.distributed)
+        return {key: float(value.cpu()) for key, value in metrics.items()}
 
     @torch.no_grad()
     def validate(self) -> dict[str, float]:
@@ -152,17 +169,38 @@ class MLPDDPMTrainer:
         for batch in self.valid_loader:
             batch = _move_batch_to_device(batch, self.device)
             condition = self._encode_condition(batch)
+            model_kwargs = self._build_model_kwargs(batch)
             losses = self.diffusion.mixed_loss(
                 target_num=batch["target_num"],
                 target_cat=batch["target_cat"],
                 target_num_mask=batch["target_num_mask"],
                 target_cat_mask=batch["target_cat_mask"],
                 condition=condition,
+                model_kwargs=model_kwargs,
             )
             batch_size = int(batch["target_num"].shape[0])
             count += batch_size
             for key, value in losses.items():
                 totals[key] = totals.get(key, 0.0) + float(value.cpu()) * batch_size
+
+        if self.distributed:
+            total_tensor = torch.tensor(
+                [
+                    totals.get("loss", 0.0),
+                    totals.get("loss_gaussian", 0.0),
+                    totals.get("loss_multinomial", 0.0),
+                    float(count),
+                ],
+                device=self.device,
+                dtype=torch.float64,
+            )
+            dist.all_reduce(total_tensor, op=dist.ReduceOp.SUM)
+            totals = {
+                "loss": float(total_tensor[0].cpu()),
+                "loss_gaussian": float(total_tensor[1].cpu()),
+                "loss_multinomial": float(total_tensor[2].cpu()),
+            }
+            count = int(total_tensor[3].item())
 
         if count == 0:
             raise ValueError("Validation loader produced no batches.")
@@ -172,7 +210,7 @@ class MLPDDPMTrainer:
         payload = {
             "step": int(step),
             "config": self.config,
-            "model_state_dict": self.diffusion.denoise_fn.state_dict(),
+            "model_state_dict": self.denoise_model.state_dict(),
             "ema_model_state_dict": self.ema_model.state_dict(),
             "optimizer_state_dict": self.optimizer.state_dict(),
             "scaler_state_dict": self.scaler.state_dict(),
@@ -190,11 +228,17 @@ class MLPDDPMTrainer:
             batch["source_cat_mask"],
         )
 
+    def _build_model_kwargs(self, batch: dict[str, Tensor]) -> dict[str, Tensor]:
+        if self.source_encoder is not None:
+            return {}
+        keys = ("source_num", "source_cat", "source_num_mask", "source_cat_mask")
+        return {key: batch[key] for key in keys if key in batch}
+
     def _update_ema(self) -> None:
         with torch.no_grad():
             for ema_parameter, parameter in zip(
                 self.ema_model.parameters(),
-                self.diffusion.denoise_fn.parameters(),
+                self.denoise_model.parameters(),
             ):
                 ema_parameter.mul_(self.ema_rate).add_(
                     parameter.detach(),
@@ -202,6 +246,8 @@ class MLPDDPMTrainer:
                 )
 
     def _ensure_metrics_header(self) -> None:
+        if not self.is_main_process:
+            return
         if self.metrics_path.exists():
             return
         with self.metrics_path.open("w", encoding="utf-8", newline="") as file:
@@ -223,9 +269,14 @@ class MLPDDPMTrainer:
 
 
 def _cycle(loader: DataLoader) -> Iterator[dict[str, Tensor]]:
+    epoch = 0
     while True:
+        sampler = getattr(loader, "sampler", None)
+        if hasattr(sampler, "set_epoch"):
+            sampler.set_epoch(epoch)
         for batch in loader:
             yield batch
+        epoch += 1
 
 
 def _move_batch_to_device(
@@ -242,3 +293,22 @@ def _format_metrics(step: int, split: str, metrics: dict[str, float]) -> str:
         f"gaussian={metrics.get('loss_gaussian', 0.0):.6f} "
         f"multinomial={metrics.get('loss_multinomial', 0.0):.6f}"
     )
+
+
+def _unwrap_ddp(module: nn.Module) -> nn.Module:
+    return module.module if hasattr(module, "module") else module
+
+
+def _all_reduce_mean(
+    metrics: dict[str, Tensor],
+    distributed: bool,
+) -> dict[str, Tensor]:
+    if not distributed:
+        return metrics
+    reduced = {}
+    for key, value in metrics.items():
+        tensor = value.detach().clone()
+        dist.all_reduce(tensor, op=dist.ReduceOp.SUM)
+        tensor /= dist.get_world_size()
+        reduced[key] = tensor
+    return reduced

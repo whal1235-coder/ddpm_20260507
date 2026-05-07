@@ -278,7 +278,9 @@ class ConditionalGaussianMultinomialDiffusion(nn.Module):
         flat_indices: Tensor,
         class_mask: Tensor,
     ) -> None:
-        output[:, flat_indices[class_mask]] = grouped_values[:, class_mask]
+        output[:, flat_indices[class_mask]] = grouped_values[:, class_mask].to(
+            dtype=output.dtype
+        )
 
     def _index_to_log_onehot(self, indices: Tensor) -> Tensor:
         if indices.ndim != 2:
@@ -292,11 +294,11 @@ class ConditionalGaussianMultinomialDiffusion(nn.Module):
         output = torch.empty(
             (indices.shape[0], self.target_cat_dim),
             device=indices.device,
-            dtype=torch.float32,
+            dtype=self.betas.dtype,
         )
         for bucket_size, feature_indices, flat_indices, class_mask in self._iter_cat_groups():
             values = indices.index_select(1, feature_indices).long()
-            onehot = F.one_hot(values, num_classes=bucket_size).to(dtype=torch.float32)
+            onehot = F.one_hot(values, num_classes=bucket_size).to(dtype=output.dtype)
             log_onehot = torch.log(onehot.clamp(min=LOG_EPS))
             self._scatter_cat_group(output, log_onehot, flat_indices, class_mask)
         return output
@@ -394,11 +396,18 @@ class ConditionalGaussianMultinomialDiffusion(nn.Module):
                 )
 
         model_input = torch.cat([noisy_num, noisy_cat], dim=1)
+        denoise_model_kwargs = dict(model_kwargs or {})
+        if getattr(self.denoise_fn, "uses_target_masks", False):
+            if target_num_mask is not None:
+                denoise_model_kwargs["target_num_mask"] = target_num_mask
+            if target_cat_mask is not None:
+                denoise_model_kwargs["target_cat_mask"] = target_cat_mask
+
         model_out = self._call_denoise_fn(
             model_input,
             timesteps,
             condition=condition,
-            model_kwargs=model_kwargs,
+            model_kwargs=denoise_model_kwargs,
         )
         if model_out.shape != model_input.shape:
             raise ValueError(
@@ -720,7 +729,7 @@ class ConditionalGaussianMultinomialDiffusion(nn.Module):
         per_feature = torch.empty(
             (model_out.shape[0], self.target_n_cat_features),
             device=model_out.device,
-            dtype=model_out.dtype,
+            dtype=torch.float32,
         )
         for _, feature_indices, flat_indices, class_mask in self._iter_cat_groups():
             valid = class_mask.unsqueeze(0)

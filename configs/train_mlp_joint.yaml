@@ -25,7 +25,12 @@ model:
     - 2048
     - 2048
     - 2048
-  dropout: 0.0
+    - 2048
+    - 2048
+    - 2048
+    - 2048
+    - 2048
+  dropout: 0.05
   activation: relu
   batch_norm: true
 
@@ -44,11 +49,11 @@ train:
   weight_decay: 0.0
   ema_rate: 0.999
   gradient_clip_norm: 1.0
-  num_workers: 4
+  num_workers: 16
   mixed_precision: false
 
 logging:
-  log_every: 10
-  validate_every: 100
-  checkpoint_every: 100
+  log_every: 100
+  validate_every: 1000
+  checkpoint_every: 1000
   save_best: true

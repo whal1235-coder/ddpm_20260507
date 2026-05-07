@@ -1,10 +1,10 @@
 seed: 42
 device: cuda
-output_dir: outputs/mlp_ddpm_no_condition
+output_dir: outputs/transformer_ddpm_he_hb_he_hct_target_only
 
 data:
-  processed_dir: datasets/processed
-  info_path: datasets/processed/info.json
+  processed_dir: datasets/processed_source_he_hb_he_hct
+  info_path: datasets/processed_source_he_hb_he_hct/info.json
 
   target:
     role: target
@@ -18,19 +18,16 @@ data:
     cat_mask_valid: target_cat_mask_valid.npy
 
 model:
-  type: mlp
-  time_embedding_dim: 128
-  hidden_layers:
-    - 2048
-    - 1024
-    - 512
-    - 256
-    - 128
+  type: transformer
+  d_model: 256
+  n_heads: 8
+  n_layers: 6
+  dim_feedforward: 1024
   dropout: 0.0
-  activation: relu
+  activation: gelu
 
 diffusion:
-  num_timesteps: 10000
+  num_timesteps: 1000
   scheduler: cosine
   gaussian_loss_type: mse
   gaussian_parametrization: eps
@@ -38,17 +35,19 @@ diffusion:
   categorical_parametrization: x0
 
 train:
-  batch_size: 4096
-  steps: 30000
-  learning_rate: 0.001
-  weight_decay: 0.0
+  # Per process/GPU batch size. With DDP, global batch size is
+  # batch_size * number_of_processes.
+  batch_size: 64
+  steps: 1000
+  learning_rate: 0.0003
+  weight_decay: 0.01
   ema_rate: 0.999
   gradient_clip_norm: 1.0
-  num_workers: 0
-  mixed_precision: false
+  num_workers: 16
+  mixed_precision: true
 
 logging:
-  log_every: 100
+  log_every: 10
   validate_every: 100
   checkpoint_every: 100
   save_best: true

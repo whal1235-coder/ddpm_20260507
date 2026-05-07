@@ -9,6 +9,7 @@ import numpy as np
 import torch
 from torch import Tensor
 from torch.utils.data import DataLoader, Dataset
+from torch.utils.data.distributed import DistributedSampler
 
 
 SplitName = Literal["train", "valid"]
@@ -86,15 +87,29 @@ def create_conditional_dataloader(
     shuffle: bool,
     num_workers: int,
     seed: int,
+    distributed: bool = False,
+    rank: int = 0,
+    world_size: int = 1,
 ) -> DataLoader:
     """Create a DataLoader from train_mlp.yaml-style config."""
     dataset = load_conditional_tabular_dataset(config, split=split)
     generator = torch.Generator()
     generator.manual_seed(seed)
+    sampler = None
+    if distributed:
+        sampler = DistributedSampler(
+            dataset,
+            num_replicas=world_size,
+            rank=rank,
+            shuffle=shuffle,
+            seed=seed,
+            drop_last=False,
+        )
     return DataLoader(
         dataset,
         batch_size=batch_size,
-        shuffle=shuffle,
+        shuffle=shuffle if sampler is None else False,
+        sampler=sampler,
         num_workers=num_workers,
         pin_memory=torch.cuda.is_available(),
         drop_last=False,

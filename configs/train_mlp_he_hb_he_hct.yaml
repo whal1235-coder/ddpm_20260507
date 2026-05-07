@@ -3,8 +3,19 @@ device: cuda
 output_dir: outputs/mlp_ddpm_he_hb_he_hct
 
 data:
-  processed_dir: datasets/processed_he_hb_he_hct
-  info_path: datasets/processed_he_hb_he_hct/info.json
+  processed_dir: datasets/processed_source_he_hb_he_hct
+  info_path: datasets/processed_source_he_hb_he_hct/info.json
+
+  condition:
+    role: source
+    num_train: source_num_train.npy
+    cat_train: source_cat_train.npy
+    num_mask_train: source_num_mask_train.npy
+    cat_mask_train: source_cat_mask_train.npy
+    num_valid: source_num_valid.npy
+    cat_valid: source_cat_valid.npy
+    num_mask_valid: source_num_mask_valid.npy
+    cat_mask_valid: source_cat_mask_valid.npy
 
   target:
     role: target

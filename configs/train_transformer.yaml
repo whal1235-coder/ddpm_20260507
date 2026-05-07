@@ -1,0 +1,64 @@
+seed: 42
+device: cuda
+output_dir: outputs/transformer_ddpm
+
+data:
+  processed_dir: datasets/processed
+  info_path: datasets/processed/info.json
+
+  condition:
+    role: source
+    num_train: source_num_train.npy
+    cat_train: source_cat_train.npy
+    num_mask_train: source_num_mask_train.npy
+    cat_mask_train: source_cat_mask_train.npy
+    num_valid: source_num_valid.npy
+    cat_valid: source_cat_valid.npy
+    num_mask_valid: source_num_mask_valid.npy
+    cat_mask_valid: source_cat_mask_valid.npy
+
+  target:
+    role: target
+    num_train: target_num_train.npy
+    cat_train: target_cat_train.npy
+    num_mask_train: target_num_mask_train.npy
+    cat_mask_train: target_cat_mask_train.npy
+    num_valid: target_num_valid.npy
+    cat_valid: target_cat_valid.npy
+    num_mask_valid: target_num_mask_valid.npy
+    cat_mask_valid: target_cat_mask_valid.npy
+
+model:
+  type: transformer
+  d_model: 256
+  n_heads: 8
+  n_layers: 6
+  dim_feedforward: 1024
+  dropout: 0.0
+  activation: gelu
+
+diffusion:
+  num_timesteps: 1000
+  scheduler: cosine
+  gaussian_loss_type: mse
+  gaussian_parametrization: eps
+  multinomial_loss_type: vb_stochastic
+  categorical_parametrization: x0
+
+train:
+  # Per process/GPU batch size. With DDP, global batch size is
+  # batch_size * number_of_processes.
+  batch_size: 128
+  steps: 1000
+  learning_rate: 0.0003
+  weight_decay: 0.01
+  ema_rate: 0.999
+  gradient_clip_norm: 1.0
+  num_workers: 16
+  mixed_precision: true
+
+logging:
+  log_every: 10
+  validate_every: 100
+  checkpoint_every: 100
+  save_best: true

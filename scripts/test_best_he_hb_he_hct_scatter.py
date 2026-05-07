@@ -1,4 +1,4 @@
-"""Compare HE_HB/HE_HCT scatter from valid data and best MLP DDPM samples."""
+"""Compare HE_HB/HE_HCT scatter from valid data and best DDPM samples."""
 
 from __future__ import annotations
 
@@ -35,16 +35,16 @@ DEFAULT_Y = "HE_HCT"
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Sample the best HE_HB/HE_HCT MLP DDPM checkpoint and compare scatter."
+        description="Sample the best HE_HB/HE_HCT DDPM checkpoint and compare scatter."
     )
     parser.add_argument(
         "--config",
-        default="configs/train_mlp_he_hb_he_hct.yaml",
+        default="configs/train_transformer.yaml",
         help="Training config used to build the model.",
     )
     parser.add_argument(
         "--checkpoint",
-        default="outputs/mlp_ddpm_he_hb_he_hct/checkpoint_best.pt",
+        default="outputs/transformer_ddpm/checkpoint_best.pt",
         help="Best checkpoint saved by scripts/train_mlp.py.",
     )
     parser.add_argument(
@@ -60,6 +60,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--x", default=DEFAULT_X)
     parser.add_argument("--y", default=DEFAULT_Y)
     parser.add_argument(
+        "--source-mode",
+        choices=("valid", "null"),
+        default="valid",
+        help="Use sampled valid source rows for conditioning, or all-missing null source.",
+    )
+    parser.add_argument(
         "--scale",
         choices=("original", "processed"),
         default="original",
@@ -73,12 +79,12 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--samples-output",
-        default="outputs/analysis/he_hb_he_hct_best_samples.npz",
+        default="outputs/analysis/he_hb_he_hct_transformer_best_samples.npz",
         help="Output NPZ for generated target arrays.",
     )
     parser.add_argument(
         "--scatter-output",
-        default="outputs/analysis/he_hb_he_hct_best_scatter_compare.png",
+        default="outputs/analysis/he_hb_he_hct_transformer_best_scatter_compare.png",
         help="Output side-by-side scatter PNG.",
     )
     return parser.parse_args()
@@ -121,6 +127,7 @@ def main() -> None:
         info=info,
         num_samples=args.num_samples,
         batch_size=args.batch_size,
+        source_mode=args.source_mode,
         device=device,
     )
     valid_num, valid_mask = load_valid_num(config)
@@ -160,10 +167,19 @@ def sample_num(
     info: dict[str, Any],
     num_samples: int,
     batch_size: int,
+    source_mode: str,
     device: torch.device,
 ) -> np.ndarray:
     generated: list[np.ndarray] = []
+    source_batches = make_source_batches(
+        config=config,
+        num_samples=num_samples,
+        batch_size=batch_size,
+        seed=0,
+        device=device,
+    ) if source_mode == "valid" else []
     total = 0
+    batch_index = 0
     while total < num_samples:
         current = min(batch_size, num_samples - total)
         condition = make_null_source_condition(
@@ -173,12 +189,86 @@ def sample_num(
             batch_size=current,
             device=device,
         )
+        model_kwargs = source_batches[batch_index] if source_mode == "valid" else {}
+        if source_encoder is not None and model_kwargs:
+            condition = encode_source_condition(source_encoder, model_kwargs)
+            model_kwargs = {}
         with torch.no_grad():
-            sample = diffusion.sample(batch_size=current, condition=condition)
+            sample = diffusion.sample(
+                batch_size=current,
+                condition=condition,
+                model_kwargs=model_kwargs,
+            )
         generated.append(sample["num"].detach().cpu().numpy())
         total += current
+        batch_index += 1
         print(f"sampled={total}/{num_samples}")
     return np.concatenate(generated, axis=0)
+
+
+def make_source_batches(
+    *,
+    config: dict[str, Any],
+    num_samples: int,
+    batch_size: int,
+    seed: int,
+    device: torch.device,
+) -> list[dict[str, torch.Tensor]]:
+    condition = config["data"].get("condition")
+    if condition is None:
+        return [{} for _ in range((num_samples + batch_size - 1) // batch_size)]
+
+    processed_dir = Path(str(config["data"]["processed_dir"]))
+    arrays = {
+        "source_num": np.load(processed_dir / condition["num_valid"]),
+        "source_cat": np.load(processed_dir / condition["cat_valid"]),
+        "source_num_mask": np.load(processed_dir / condition["num_mask_valid"]),
+        "source_cat_mask": np.load(processed_dir / condition["cat_mask_valid"]),
+    }
+    n_rows = len(next(iter(arrays.values())))
+    rng = np.random.default_rng(seed)
+    indices = rng.choice(n_rows, size=num_samples, replace=num_samples > n_rows)
+
+    batches = []
+    for start in range(0, num_samples, batch_size):
+        batch_indices = indices[start : start + batch_size]
+        batches.append(
+            {
+                "source_num": torch.as_tensor(
+                    arrays["source_num"][batch_indices],
+                    device=device,
+                    dtype=torch.float32,
+                ),
+                "source_cat": torch.as_tensor(
+                    arrays["source_cat"][batch_indices],
+                    device=device,
+                    dtype=torch.long,
+                ),
+                "source_num_mask": torch.as_tensor(
+                    arrays["source_num_mask"][batch_indices],
+                    device=device,
+                    dtype=torch.float32,
+                ),
+                "source_cat_mask": torch.as_tensor(
+                    arrays["source_cat_mask"][batch_indices],
+                    device=device,
+                    dtype=torch.float32,
+                ),
+            }
+        )
+    return batches
+
+
+def encode_source_condition(
+    source_encoder: torch.nn.Module,
+    source_batch: dict[str, torch.Tensor],
+) -> torch.Tensor:
+    return source_encoder(
+        source_batch["source_num"],
+        source_batch["source_cat"],
+        source_batch["source_num_mask"],
+        source_batch["source_cat_mask"],
+    )
 
 
 def make_null_source_condition(

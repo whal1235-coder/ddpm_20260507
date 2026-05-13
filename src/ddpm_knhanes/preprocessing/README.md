@@ -24,7 +24,7 @@ Run from the project root:
 
 ```powershell
 $env:PYTHONPATH = "src"
-python scripts/preprocess.py --config configs/preprocess.yaml
+python scripts/preprocess/preprocess.py --config configs/preprocess/all_plain.yaml
 ```
 
 The config schema is:
@@ -53,14 +53,15 @@ variables:
       - urine_test
 
 output:
-  output_dir: datasets/preprocessed
-  processed_dir: datasets/processed
+  output_dir: datasets/gaussian_quantile_transformed/_intermediate/default
+  processed_dir: datasets/gaussian_quantile_transformed/default
   keep_intermediate: false
 
 split:
   seed: 42
   train_ratio: 0.9
-  validation_ratio: 0.1
+  validation_ratio: 0.05
+  test_ratio: 0.05
 
 transform:
   numerical: gaussian_quantile
@@ -90,18 +91,18 @@ values and `0` for missing, flagged, skipped, or invalid values.
 When `keep_intermediate` is `true`, the group-level preprocessing outputs are:
 
 ```text
-datasets/preprocessed/questionnaire_preprocessed.parquet
-datasets/preprocessed/questionnaire_valid_value_mask.parquet
-datasets/preprocessed/dietary_preprocessed.parquet
-datasets/preprocessed/dietary_valid_value_mask.parquet
-datasets/preprocessed/blood_test_preprocessed.parquet
-datasets/preprocessed/blood_test_valid_value_mask.parquet
-datasets/preprocessed/urine_test_preprocessed.parquet
-datasets/preprocessed/urine_test_valid_value_mask.parquet
+datasets/gaussian_quantile_transformed/_intermediate/default/questionnaire_preprocessed.parquet
+datasets/gaussian_quantile_transformed/_intermediate/default/questionnaire_valid_value_mask.parquet
+datasets/gaussian_quantile_transformed/_intermediate/default/dietary_preprocessed.parquet
+datasets/gaussian_quantile_transformed/_intermediate/default/dietary_valid_value_mask.parquet
+datasets/gaussian_quantile_transformed/_intermediate/default/blood_test_preprocessed.parquet
+datasets/gaussian_quantile_transformed/_intermediate/default/blood_test_valid_value_mask.parquet
+datasets/gaussian_quantile_transformed/_intermediate/default/urine_test_preprocessed.parquet
+datasets/gaussian_quantile_transformed/_intermediate/default/urine_test_valid_value_mask.parquet
 ```
 
 The same script then prepares model-facing train/validation files under
-`datasets/processed/`, gathered into `source` and `target` datasets. Each role
+`datasets/gaussian_quantile_transformed/default/`, gathered into `source` and `target` datasets. Each role
 is split into numerical values, categorical values, numerical masks, and
 categorical masks for both train and validation splits. By default, intermediate
-`datasets/preprocessed/` files are removed after the final files are created.
+`datasets/gaussian_quantile_transformed/_intermediate/default/` files are removed after the final files are created.

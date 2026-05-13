@@ -1,0 +1,5 @@
+{
+"meta":{"test_sets":["test"],"test_metrics":[{"best_value":"Max","name":"PRAUC"},{"best_value":"Min","name":"Logloss"}],"learn_metrics":[{"best_value":"Max","name":"PRAUC"},{"best_value":"Min","name":"Logloss"}],"launch_mode":"Train","parameters":"","iteration_count":1,"learn_sets":["learn"],"name":"experiment"},
+"iterations":[
+{"learn":[0.7354463443,0.6856928717],"iteration":0,"passed_time":0.151316805,"remaining_time":0,"test":[0.7435184795,0.6856751146]}
+]}

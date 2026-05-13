@@ -1,13 +1,16 @@
 seed: 42
 device: cuda
-output_dir: outputs/transformer_ddpm_he_hb_he_hct
+output_dir: outputs/transformer_ddpm_disease_indicator
 
 data:
-  processed_dir: datasets/processed_source_he_hb_he_hct
-  info_path: datasets/processed_source_he_hb_he_hct/info.json
+  processed_dir: datasets/processed_disease_indicator
+  info_path: datasets/processed_disease_indicator/info.json
+  require_complete_target: true
 
   condition:
     role: source
+    processed_dir: datasets/processed_disease_source
+    info_path: datasets/processed_disease_source/info.json
     num_train: source_num_train.npy
     cat_train: source_cat_train.npy
     num_mask_train: source_num_mask_train.npy
@@ -16,9 +19,15 @@ data:
     cat_valid: source_cat_valid.npy
     num_mask_valid: source_num_mask_valid.npy
     cat_mask_valid: source_cat_mask_valid.npy
+    num_test: source_num_test.npy
+    cat_test: source_cat_test.npy
+    num_mask_test: source_num_mask_test.npy
+    cat_mask_test: source_cat_mask_test.npy
 
   target:
     role: target
+    processed_dir: datasets/processed_disease_indicator
+    info_path: datasets/processed_disease_indicator/info.json
     num_train: target_num_train.npy
     cat_train: target_cat_train.npy
     num_mask_train: target_num_mask_train.npy
@@ -27,13 +36,17 @@ data:
     cat_valid: target_cat_valid.npy
     num_mask_valid: target_num_mask_valid.npy
     cat_mask_valid: target_cat_mask_valid.npy
+    num_test: target_num_test.npy
+    cat_test: target_cat_test.npy
+    num_mask_test: target_num_mask_test.npy
+    cat_mask_test: target_cat_mask_test.npy
 
 model:
   type: transformer
-  d_model: 256
-  n_heads: 8
-  n_layers: 6
-  dim_feedforward: 1024
+  d_model: 768
+  n_heads: 12
+  n_layers: 12
+  dim_feedforward: 3072
   dropout: 0.0
   activation: gelu
 
@@ -46,19 +59,22 @@ diffusion:
   categorical_parametrization: x0
 
 train:
-  # Per process/GPU batch size. With DDP, global batch size is
-  # batch_size * number_of_processes.
-  batch_size: 16
-  steps: 1000
-  learning_rate: 0.0003
-  weight_decay: 0.01
-  ema_rate: 0.999
+  batch_size: 256
+  gradient_accumulation_steps: 4
+  steps: 100000
+  learning_rate: 0.0001
+  weight_decay: 0.05
+  ema_rate: 0.9999
   gradient_clip_norm: 1.0
   num_workers: 16
   mixed_precision: true
+  lr_scheduler:
+    type: cosine
+    warmup_steps: 2000
+    min_learning_rate: 0.00001
 
 logging:
-  log_every: 10
-  validate_every: 100
-  checkpoint_every: 100
+  log_every: 50
+  validate_every: 500
+  checkpoint_every: 1000
   save_best: true

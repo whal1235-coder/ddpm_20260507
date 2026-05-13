@@ -1,0 +1,80 @@
+seed: 42
+device: cuda
+output_dir: outputs/transformer_experiment
+
+data:
+  processed_dir: datasets/processed_disease_indicator
+  info_path: datasets/processed_disease_indicator/info.json
+  require_complete_target: true
+
+  condition:
+    role: source
+    processed_dir: datasets/processed_disease_source
+    info_path: datasets/processed_disease_source/info.json
+    num_train: source_num_train.npy
+    cat_train: source_cat_train.npy
+    num_mask_train: source_num_mask_train.npy
+    cat_mask_train: source_cat_mask_train.npy
+    num_valid: source_num_valid.npy
+    cat_valid: source_cat_valid.npy
+    num_mask_valid: source_num_mask_valid.npy
+    cat_mask_valid: source_cat_mask_valid.npy
+    num_test: source_num_test.npy
+    cat_test: source_cat_test.npy
+    num_mask_test: source_num_mask_test.npy
+    cat_mask_test: source_cat_mask_test.npy
+
+  target:
+    role: target
+    processed_dir: datasets/processed_disease_indicator
+    info_path: datasets/processed_disease_indicator/info.json
+    num_train: target_num_train.npy
+    cat_train: target_cat_train.npy
+    num_mask_train: target_num_mask_train.npy
+    cat_mask_train: target_cat_mask_train.npy
+    num_valid: target_num_valid.npy
+    cat_valid: target_cat_valid.npy
+    num_mask_valid: target_num_mask_valid.npy
+    cat_mask_valid: target_cat_mask_valid.npy
+    num_test: target_num_test.npy
+    cat_test: target_cat_test.npy
+    num_mask_test: target_num_mask_test.npy
+    cat_mask_test: target_cat_mask_test.npy
+
+model:
+  type: transformer
+  d_model: 2048
+  n_heads: 16
+  n_layers: 8
+  dim_feedforward: 8192
+  dropout: 0.1
+  activation: gelu
+
+diffusion:
+  num_timesteps: 1000
+  scheduler: cosine
+  gaussian_loss_type: mse
+  gaussian_parametrization: eps
+  multinomial_loss_type: vb_stochastic
+  categorical_parametrization: x0
+
+train:
+  batch_size: 1024
+  gradient_accumulation_steps: 1
+  steps: 2000
+  learning_rate: 1e-5
+  weight_decay: 0.05
+  ema_rate: 0.9999
+  gradient_clip_norm: 1.0
+  num_workers: 16
+  mixed_precision: true
+  lr_scheduler:
+    type: cosine
+    warmup_steps: 100
+    min_learning_rate: 1e-6
+
+logging:
+  log_every: 10
+  validate_every: 10
+  checkpoint_every: 1000
+  save_best: false

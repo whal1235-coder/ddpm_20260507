@@ -1,0 +1,31 @@
+data:
+  train_path: datasets/catboost_indicators/train.parquet
+  valid_path: datasets/catboost_indicators/valid.parquet
+  test_path: datasets/catboost_indicators/test.parquet
+  feature_info_path: datasets/catboost_indicators/feature_info.json
+
+output:
+  output_dir: outputs/indicator_prediction/catboost_disease_joint
+
+regressor:
+  iterations: 10000
+  learning_rate: 0.03
+  depth: 6
+  random_seed: 42
+  early_stopping_rounds: 100
+  task_type: CPU
+  thread_count: 16
+  verbose: 50
+
+classifier:
+  iterations: 10000
+  learning_rate: 0.03
+  depth: 6
+  loss_function: Logloss
+  eval_metric: AUC
+  auto_class_weights: Balanced
+  random_seed: 42
+  early_stopping_rounds: 100
+  task_type: CPU
+  thread_count: 16
+  verbose: 50

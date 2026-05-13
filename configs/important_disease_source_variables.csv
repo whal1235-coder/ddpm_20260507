@@ -1,0 +1,17 @@
+disease,variable,rank,description
+anemia,N_FE,1,1일 철 섭취량
+anemia,LQ_LF_S,2,노인생활기능척도
+diabetes,BO1,1,주관적체형인식
+diabetes,BS6_2_1,2,과거흡연자 일반담배(궐련) 흡연기간 (연)
+dyslipidemia,N_FAT,1,1일 지방 섭취량
+dyslipidemia,BO1,2,주관적체형인식
+hepatitis_b,marri_1,1,결혼여부
+hepatitis_b,marri_2,2,결혼상태
+hepatitis_c,BS6_2,1,과거흡연자 일반담배(궐련) 흡연기간 (월 환산)
+hepatitis_c,BS6_2_1,2,과거흡연자 일반담배(궐련) 흡연기간 (연)
+hypertension,BE3_31,1,1주일간 걷기 일수
+hypertension,LW_ms_a,2,초경연령
+kidney_disease,N_NA,1,1일 나트륨 섭취량
+kidney_disease,npins,2,민간의료가입여부
+liver_disease,BO1,1,주관적체형인식
+liver_disease,LW_ms,2,초경연령

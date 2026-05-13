@@ -36,7 +36,8 @@ output:
 split:
   seed: 42
   train_ratio: 0.9
-  validation_ratio: 0.1
+  validation_ratio: 0.05
+  test_ratio: 0.05
 
 transform:
   numerical: gaussian_quantile

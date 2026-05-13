@@ -1,0 +1,41 @@
+datasets:
+  years:
+    - 2013
+    - 2014
+    - 2015
+    - 2016
+    - 2017
+    - 2018
+    - 2019
+    - 2020
+    - 2021
+    - 2022
+    - 2023
+    - 2024
+  data_path_template: datasets/raw/hn{year_short}_all.sas7bdat
+  metadata_path: datasets/raw/metadata.csv
+  skip_years_path: datasets/raw/skip_years.csv
+
+variables:
+  variable_groups:
+    - dyslipidemia
+  variables_path_template: datasets/raw/{variable}_variables.txt
+  roles:
+    target:
+      - dyslipidemia
+
+output:
+  output_dir: datasets/preprocessed_disease_dyslipidemia
+  processed_dir: datasets/processed_disease_dyslipidemia
+  keep_intermediate: false
+
+split:
+  seed: 42
+  train_ratio: 0.9
+  validation_ratio: 0.05
+  test_ratio: 0.05
+
+transform:
+  numerical: gaussian_quantile
+
+sas_encoding: cp949

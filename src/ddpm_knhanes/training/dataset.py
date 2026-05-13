@@ -12,7 +12,7 @@ from torch.utils.data import DataLoader, Dataset
 from torch.utils.data.distributed import DistributedSampler
 
 
-SplitName = Literal["train", "valid"]
+SplitName = Literal["train", "valid", "test"]
 
 
 class ConditionalTabularDataset(Dataset):
@@ -124,39 +124,56 @@ def load_conditional_tabular_dataset(
 ) -> ConditionalTabularDataset:
     """Load all source/target arrays for one split."""
     data_config = config["data"]
-    processed_dir = Path(data_config["processed_dir"])
-    suffix = "valid" if split == "valid" else "train"
+    suffix = "valid" if split == "valid" else split
 
     condition = data_config.get("condition")
     target = data_config["target"]
     source_num = source_cat = source_num_mask = source_cat_mask = None
     if condition is not None:
-        source_num = _load_array(processed_dir / condition[f"num_{suffix}"], torch.float32)
-        source_cat = _load_array(processed_dir / condition[f"cat_{suffix}"], torch.long)
+        source_dir = _role_processed_dir(data_config, condition)
+        source_num = _load_array(source_dir / condition[f"num_{suffix}"], torch.float32)
+        source_cat = _load_array(source_dir / condition[f"cat_{suffix}"], torch.long)
         source_num_mask = _load_array(
-            processed_dir / condition[f"num_mask_{suffix}"],
+            source_dir / condition[f"num_mask_{suffix}"],
             torch.float32,
         )
         source_cat_mask = _load_array(
-            processed_dir / condition[f"cat_mask_{suffix}"],
+            source_dir / condition[f"cat_mask_{suffix}"],
             torch.float32,
         )
+
+    target_dir = _role_processed_dir(data_config, target)
+    target_num = _load_array(target_dir / target[f"num_{suffix}"], torch.float32)
+    target_cat = _load_array(target_dir / target[f"cat_{suffix}"], torch.long)
+    target_num_mask = _load_array(
+        target_dir / target[f"num_mask_{suffix}"],
+        torch.float32,
+    )
+    target_cat_mask = _load_array(
+        target_dir / target[f"cat_mask_{suffix}"],
+        torch.float32,
+    )
+
+    if bool(data_config.get("require_complete_target", True)):
+        keep_rows = _complete_target_rows(target_num_mask, target_cat_mask)
+        source_num = _filter_optional_rows(source_num, keep_rows)
+        source_cat = _filter_optional_rows(source_cat, keep_rows)
+        source_num_mask = _filter_optional_rows(source_num_mask, keep_rows)
+        source_cat_mask = _filter_optional_rows(source_cat_mask, keep_rows)
+        target_num = target_num[keep_rows]
+        target_cat = target_cat[keep_rows]
+        target_num_mask = target_num_mask[keep_rows]
+        target_cat_mask = target_cat_mask[keep_rows]
 
     return ConditionalTabularDataset(
         source_num=source_num,
         source_cat=source_cat,
         source_num_mask=source_num_mask,
         source_cat_mask=source_cat_mask,
-        target_num=_load_array(processed_dir / target[f"num_{suffix}"], torch.float32),
-        target_cat=_load_array(processed_dir / target[f"cat_{suffix}"], torch.long),
-        target_num_mask=_load_array(
-            processed_dir / target[f"num_mask_{suffix}"],
-            torch.float32,
-        ),
-        target_cat_mask=_load_array(
-            processed_dir / target[f"cat_mask_{suffix}"],
-            torch.float32,
-        ),
+        target_num=target_num,
+        target_cat=target_cat,
+        target_num_mask=target_num_mask,
+        target_cat_mask=target_cat_mask,
     )
 
 
@@ -166,3 +183,31 @@ def _load_array(path: Path, dtype: torch.dtype) -> Tensor:
     array = np.load(path)
     tensor = torch.from_numpy(array)
     return tensor.to(dtype=dtype)
+
+
+def _role_processed_dir(
+    data_config: dict[str, Any],
+    role_config: dict[str, Any],
+) -> Path:
+    return Path(str(role_config.get("processed_dir", data_config["processed_dir"])))
+
+
+def _complete_target_rows(target_num_mask: Tensor, target_cat_mask: Tensor) -> Tensor:
+    if target_num_mask.ndim != 2:
+        raise ValueError("target_num_mask must have shape (rows, features).")
+    if target_cat_mask.ndim != 2:
+        raise ValueError("target_cat_mask must have shape (rows, features).")
+    if len(target_num_mask) != len(target_cat_mask):
+        raise ValueError(
+            "target_num_mask and target_cat_mask have different row counts: "
+            f"{len(target_num_mask)} != {len(target_cat_mask)}"
+        )
+    keep_num = target_num_mask.to(dtype=torch.bool).all(dim=1)
+    keep_cat = target_cat_mask.to(dtype=torch.bool).all(dim=1)
+    return keep_num & keep_cat
+
+
+def _filter_optional_rows(tensor: Tensor | None, keep_rows: Tensor) -> Tensor | None:
+    if tensor is None:
+        return None
+    return tensor[keep_rows]

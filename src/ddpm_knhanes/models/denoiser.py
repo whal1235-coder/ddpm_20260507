@@ -141,7 +141,7 @@ class MLPDenoiser(nn.Module):
 
 
 class TransformerDenoiser(nn.Module):
-    """Transformer denoiser over source context and noisy target feature tokens."""
+    """Decoder-style transformer denoiser over source and noisy target tokens."""
 
     uses_target_masks = True
 
@@ -166,6 +166,8 @@ class TransformerDenoiser(nn.Module):
             raise ValueError("d_model must be positive.")
         if n_heads <= 0:
             raise ValueError("n_heads must be positive.")
+        if d_model % n_heads:
+            raise ValueError("d_model must be divisible by n_heads.")
         if n_layers <= 0:
             raise ValueError("n_layers must be positive.")
         if dim_feedforward <= 0:
@@ -187,6 +189,10 @@ class TransformerDenoiser(nn.Module):
         self.target_dim = self.target_n_num_features + self.target_cat_dim
         if self.target_dim <= 0:
             raise ValueError("At least one target feature is required.")
+        self.d_model = int(d_model)
+        self.n_heads = int(n_heads)
+        self.source_n_tokens = self.source_n_num_features + self.source_n_cat_features
+        self.target_n_tokens = self.target_n_num_features + self.target_n_cat_features
 
         self.tokenizer = SourceTargetTabularTokenizer(
             source_n_num_features=self.source_n_num_features,
@@ -196,24 +202,30 @@ class TransformerDenoiser(nn.Module):
             d_model=d_model,
         )
         self.time_embedding = SinusoidalTimeEmbedding(d_model)
-        encoder_layer = nn.TransformerEncoderLayer(
-            d_model=d_model,
-            nhead=n_heads,
-            dim_feedforward=dim_feedforward,
-            dropout=dropout,
-            activation=activation,
-            batch_first=True,
+        self.source_k_proj = (
+            nn.Linear(d_model, d_model) if self.source_n_tokens > 0 else None
         )
-        self.transformer = nn.TransformerEncoder(encoder_layer, num_layers=n_layers)
+        self.source_v_proj = (
+            nn.Linear(d_model, d_model) if self.source_n_tokens > 0 else None
+        )
+        self.layers = nn.ModuleList(
+            [
+                _TargetDecoderLayer(
+                    d_model=d_model,
+                    n_heads=n_heads,
+                    dim_feedforward=dim_feedforward,
+                    dropout=dropout,
+                    activation=activation,
+                )
+                for _ in range(n_layers)
+            ]
+        )
         self.output_norm = nn.LayerNorm(d_model)
-        self.num_head = (
-            nn.Linear(d_model, 1) if self.target_n_num_features > 0 else None
+        self.num_heads = nn.ModuleList(
+            [nn.Linear(d_model, 1) for _ in range(self.target_n_num_features)]
         )
-        self.target_max_n_classes = max(self.target_category_sizes, default=0)
-        self.cat_head = (
-            nn.Linear(d_model, self.target_max_n_classes)
-            if self.target_n_cat_features > 0
-            else None
+        self.cat_heads = nn.ModuleList(
+            [nn.Linear(d_model, size) for size in self.target_category_sizes]
         )
 
         self.register_buffer(
@@ -284,7 +296,7 @@ class TransformerDenoiser(nn.Module):
             source_cat = torch.empty((batch_size, 0), device=device, dtype=torch.long)
             source_cat_mask = noisy_target.new_empty((batch_size, 0))
 
-        tokens = self.tokenizer(
+        tokenized = self.tokenizer(
             source_num=source_num,
             source_cat=source_cat,
             source_num_mask=source_num_mask,
@@ -294,28 +306,62 @@ class TransformerDenoiser(nn.Module):
             target_num_mask=target_num_mask,
             target_cat_mask=target_cat_mask,
         )
-        time_values = self.time_embedding(timesteps).to(dtype=tokens.dtype).unsqueeze(1)
-        hidden = self.transformer(tokens + time_values)
-        hidden = self.output_norm(hidden)
+        source_tokens = tokenized["source_tokens"]
+        source_mask = tokenized["source_mask"].to(dtype=torch.bool)
+        target_tokens = tokenized["target_tokens"]
+        target_mask = tokenized["target_mask"].to(dtype=torch.bool)
 
-        target_num_start = self.source_n_num_features
-        target_num_end = target_num_start + self.target_n_num_features
-        target_cat_start = (
-            self.source_n_num_features
-            + self.target_n_num_features
-            + self.source_n_cat_features
-        )
-        target_cat_end = target_cat_start + self.target_n_cat_features
+        time_values = self.time_embedding(timesteps).to(dtype=target_tokens.dtype)
+        target_hidden = target_tokens + time_values.unsqueeze(1)
+        source_k, source_v = self._source_key_values(source_tokens, source_mask)
+        for layer in self.layers:
+            target_hidden = layer(
+                target_hidden,
+                target_mask,
+                source_k=source_k,
+                source_v=source_v,
+                source_mask=source_mask,
+            )
+        hidden = self.output_norm(target_hidden)
 
         outputs = []
         if self.target_n_num_features > 0:
-            num_hidden = hidden[:, target_num_start:target_num_end]
-            outputs.append(self.num_head(num_hidden).squeeze(2))
+            num_hidden = hidden[:, : self.target_n_num_features]
+            outputs.append(
+                torch.cat(
+                    [
+                        head(num_hidden[:, index])
+                        for index, head in enumerate(self.num_heads)
+                    ],
+                    dim=1,
+                )
+            )
         if self.target_n_cat_features > 0:
-            cat_hidden = hidden[:, target_cat_start:target_cat_end]
-            cat_logits = self.cat_head(cat_hidden)
-            outputs.append(self._flatten_target_cat_logits(cat_logits))
+            cat_hidden = hidden[:, self.target_n_num_features :]
+            outputs.append(
+                torch.cat(
+                    [
+                        head(cat_hidden[:, index])
+                        for index, head in enumerate(self.cat_heads)
+                    ],
+                    dim=1,
+                )
+            )
         return torch.cat(outputs, dim=1)
+
+    def _source_key_values(
+        self,
+        source_tokens: Tensor,
+        source_mask: Tensor,
+    ) -> tuple[Tensor | None, Tensor | None]:
+        if self.source_n_tokens == 0:
+            return None, None
+        if self.source_k_proj is None or self.source_v_proj is None:
+            raise ValueError("Source projections are not initialized.")
+        source_mask_values = source_mask.to(dtype=source_tokens.dtype).unsqueeze(2)
+        source_k = self.source_k_proj(source_tokens) * source_mask_values
+        source_v = self.source_v_proj(source_tokens) * source_mask_values
+        return _split_heads(source_k, self.n_heads), _split_heads(source_v, self.n_heads)
 
     def _log_cat_to_index(self, log_cat: Tensor) -> Tensor:
         if self.target_n_cat_features == 0:
@@ -336,22 +382,6 @@ class TransformerDenoiser(nn.Module):
             indices.append(log_cat[:, start:end].argmax(dim=1, keepdim=True))
         return torch.cat(indices, dim=1)
 
-    def _flatten_target_cat_logits(self, logits: Tensor) -> Tensor:
-        if logits.shape != (
-            logits.shape[0],
-            self.target_n_cat_features,
-            self.target_max_n_classes,
-        ):
-            raise ValueError(
-                "Categorical logits must have shape "
-                f"(batch, {self.target_n_cat_features}, {self.target_max_n_classes})."
-            )
-        parts = [
-            logits[:, index, : int(size)]
-            for index, size in enumerate(self.target_category_sizes)
-        ]
-        return torch.cat(parts, dim=1)
-
     @staticmethod
     def _default_mask(
         mask: Tensor | None,
@@ -362,6 +392,118 @@ class TransformerDenoiser(nn.Module):
         if mask is None:
             return torch.ones((batch_size, n_features), device=device, dtype=torch.float32)
         return mask.to(device=device, dtype=torch.float32)
+
+
+class _TargetDecoderLayer(nn.Module):
+    """Pre-norm target decoder layer with reused source key/value tensors."""
+
+    def __init__(
+        self,
+        *,
+        d_model: int,
+        n_heads: int,
+        dim_feedforward: int,
+        dropout: float,
+        activation: str,
+    ) -> None:
+        super().__init__()
+        self.n_heads = int(n_heads)
+        self.self_norm = nn.LayerNorm(d_model)
+        self.cross_norm = nn.LayerNorm(d_model)
+        self.ffn_norm = nn.LayerNorm(d_model)
+        self.self_q_proj = nn.Linear(d_model, d_model)
+        self.self_k_proj = nn.Linear(d_model, d_model)
+        self.self_v_proj = nn.Linear(d_model, d_model)
+        self.self_out_proj = nn.Linear(d_model, d_model)
+        self.cross_q_proj = nn.Linear(d_model, d_model)
+        self.cross_out_proj = nn.Linear(d_model, d_model)
+        self.ffn_in = nn.Linear(d_model, dim_feedforward)
+        self.ffn_out = nn.Linear(dim_feedforward, d_model)
+        self.activation = _make_activation(activation)
+        self.attn_dropout = nn.Dropout(dropout)
+        self.residual_dropout = nn.Dropout(dropout)
+        self.ffn_dropout = nn.Dropout(dropout)
+
+    def forward(
+        self,
+        target: Tensor,
+        target_mask: Tensor,
+        *,
+        source_k: Tensor | None,
+        source_v: Tensor | None,
+        source_mask: Tensor,
+    ) -> Tensor:
+        target_mask_values = target_mask.to(dtype=target.dtype).unsqueeze(2)
+
+        self_input = self.self_norm(target)
+        self_q = self.self_q_proj(self_input) * target_mask_values
+        self_k = self.self_k_proj(self_input) * target_mask_values
+        self_v = self.self_v_proj(self_input) * target_mask_values
+        self_attn = _masked_attention(
+            _split_heads(self_q, self.n_heads),
+            _split_heads(self_k, self.n_heads),
+            _split_heads(self_v, self.n_heads),
+            query_mask=target_mask,
+            key_mask=target_mask,
+            dropout=self.attn_dropout,
+        )
+        self_update = self.self_out_proj(_merge_heads(self_attn)) * target_mask_values
+        target = target + self.residual_dropout(self_update)
+
+        if source_k is not None and source_v is not None:
+            cross_input = self.cross_norm(target)
+            cross_q = self.cross_q_proj(cross_input) * target_mask_values
+            cross_attn = _masked_attention(
+                _split_heads(cross_q, self.n_heads),
+                source_k,
+                source_v,
+                query_mask=target_mask,
+                key_mask=source_mask,
+                dropout=self.attn_dropout,
+            )
+            cross_update = self.cross_out_proj(_merge_heads(cross_attn))
+            cross_update = cross_update * target_mask_values
+            target = target + self.residual_dropout(cross_update)
+
+        ffn_input = self.ffn_norm(target)
+        ffn_update = self.ffn_out(
+            self.ffn_dropout(self.activation(self.ffn_in(ffn_input)))
+        )
+        ffn_update = ffn_update * target_mask_values
+        return target + self.residual_dropout(ffn_update)
+
+
+def _split_heads(values: Tensor, n_heads: int) -> Tensor:
+    batch_size, n_tokens, d_model = values.shape
+    head_dim = d_model // n_heads
+    return values.view(batch_size, n_tokens, n_heads, head_dim).transpose(1, 2)
+
+
+def _merge_heads(values: Tensor) -> Tensor:
+    batch_size, n_heads, n_tokens, head_dim = values.shape
+    return values.transpose(1, 2).reshape(batch_size, n_tokens, n_heads * head_dim)
+
+
+def _masked_attention(
+    query: Tensor,
+    key: Tensor,
+    value: Tensor,
+    *,
+    query_mask: Tensor,
+    key_mask: Tensor,
+    dropout: nn.Module,
+) -> Tensor:
+    scores = torch.matmul(query, key.transpose(-2, -1)) / math.sqrt(query.shape[-1])
+    key_mask = key_mask.to(dtype=torch.bool)
+    has_key = key_mask.any(dim=1)
+    scores = scores.masked_fill(~key_mask[:, None, None, :], -torch.inf)
+    scores = torch.where(has_key[:, None, None, None], scores, torch.zeros_like(scores))
+    weights = torch.softmax(scores, dim=-1)
+    weights = weights * key_mask[:, None, None, :].to(dtype=weights.dtype)
+    weights = weights * query_mask[:, None, :, None].to(dtype=weights.dtype)
+    weights = dropout(weights)
+    output = torch.matmul(weights, value)
+    return output * query_mask[:, None, :, None].to(dtype=output.dtype)
 
 
 def _make_activation(name: str) -> nn.Module:

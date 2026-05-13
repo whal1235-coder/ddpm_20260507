@@ -1,0 +1,33 @@
+data:
+  train_path: datasets/catboost_disease/train.parquet
+  valid_path: datasets/catboost_disease/valid.parquet
+  test_path: datasets/catboost_disease/test.parquet
+  feature_info_path: datasets/catboost_disease/feature_info.json
+
+output:
+  output_dir: outputs/disease_prediction/catboost_balanced
+
+train:
+  targets:
+    - diabetes
+    - hypertension
+    - dyslipidemia
+    - liver_disease
+    - hepatitis_b
+    - hepatitis_c
+    - kidney_disease
+    - anemia
+  threshold: 0.5
+
+model:
+  iterations: 10000
+  learning_rate: 0.03
+  depth: 6
+  loss_function: Logloss
+  eval_metric: AUC
+  auto_class_weights: Balanced
+  random_seed: 42
+  early_stopping_rounds: 100
+  task_type: CPU
+  thread_count: 16
+  verbose: 50

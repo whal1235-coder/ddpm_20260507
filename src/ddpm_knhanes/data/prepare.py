@@ -22,6 +22,7 @@ def prepare_variable_group_dataset(
     seed: int,
     train_ratio: float,
     validation_ratio: float,
+    test_ratio: float = 0.0,
 ) -> dict[str, pd.DataFrame]:
     """Shuffle, split, transform numerical columns, and save model-ready data."""
     if values.shape != valid_value_mask.shape:
@@ -42,6 +43,7 @@ def prepare_variable_group_dataset(
         train_ratio=train_ratio,
         validation_ratio=validation_ratio,
         seed=seed,
+        test_ratio=test_ratio,
     )
 
     transformed_values = values.copy()
@@ -81,6 +83,7 @@ def prepare_variable_group_dataset(
         seed,
         train_ratio,
         validation_ratio,
+        test_ratio,
     )
     return split_outputs
 
@@ -154,6 +157,7 @@ def _write_prepare_info(
     seed: int,
     train_ratio: float,
     validation_ratio: float,
+    test_ratio: float,
 ) -> None:
     info = {
         "variable_group_name": variable_group_name,
@@ -162,8 +166,10 @@ def _write_prepare_info(
         "seed": seed,
         "train_ratio": train_ratio,
         "validation_ratio": validation_ratio,
+        "test_ratio": test_ratio,
         "train_size": int(len(split_indices["train"])),
         "validation_size": int(len(split_indices["validation"])),
+        "test_size": int(len(split_indices.get("test", []))),
         "numerical_transform": "gaussian_quantile",
         "numerical_transform_fit": "train_valid_values_only",
         "numerical_transformer_path": str(transformer_path),

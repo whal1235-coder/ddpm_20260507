@@ -15,22 +15,25 @@ datasets:
   data_path_template: datasets/raw/hn{year_short}_all.sas7bdat
   metadata_path: datasets/raw/metadata.csv
   skip_years_path: datasets/raw/skip_years.csv
-  
+
 variables:
   variable_groups:
-    - he_hb_he_hct
+    - hepatitis_c
   variables_path_template: datasets/raw/{variable}_variables.txt
   roles:
     target:
-      - he_hb_he_hct
+      - hepatitis_c
 
 output:
-  processed_dir: datasets/processed_he_hb_he_hct
+  output_dir: datasets/preprocessed_disease_hepatitis_c
+  processed_dir: datasets/processed_disease_hepatitis_c
+  keep_intermediate: false
 
 split:
   seed: 42
   train_ratio: 0.9
-  validation_ratio: 0.1
+  validation_ratio: 0.05
+  test_ratio: 0.05
 
 transform:
   numerical: gaussian_quantile

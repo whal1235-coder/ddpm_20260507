@@ -65,6 +65,7 @@ def main() -> None:
             seed=settings["split_seed"],
             train_ratio=settings["train_ratio"],
             validation_ratio=settings["validation_ratio"],
+            test_ratio=settings["test_ratio"],
         )
         print(
             f"{variable_group['name']}: shape={data.shape}, "
@@ -80,6 +81,7 @@ def main() -> None:
         seed=settings["split_seed"],
         train_ratio=settings["train_ratio"],
         validation_ratio=settings["validation_ratio"],
+        test_ratio=settings["test_ratio"],
     )
     cleanup_variable_group_processed_files(
         processed_dir=settings["processed_dir"],
@@ -116,8 +118,8 @@ def _parse_config(config: dict[str, Any], base_dir: Path) -> dict[str, Any]:
         raise ValueError(
             "variables must define variable_groups and variables_path_template."
         )
-    if not isinstance(roles, dict) or "target" not in roles:
-        raise ValueError("variables.roles must define target groups.")
+    if not isinstance(roles, dict) or not roles:
+        raise ValueError("variables.roles must define at least one role.")
     _validate_roles(roles, variable_groups)
     if transform_config.get("numerical", "gaussian_quantile") != "gaussian_quantile":
         raise ValueError("Only transform.numerical=gaussian_quantile is supported.")
@@ -161,6 +163,7 @@ def _parse_config(config: dict[str, Any], base_dir: Path) -> dict[str, Any]:
         "split_seed": int(split_config.get("seed", 42)),
         "train_ratio": float(split_config.get("train_ratio", 0.9)),
         "validation_ratio": float(split_config.get("validation_ratio", 0.1)),
+        "test_ratio": float(split_config.get("test_ratio", 0.0)),
         "sas_encoding": config.get("sas_encoding"),
     }
 
@@ -172,12 +175,14 @@ def gather_source_target_datasets(
     seed: int,
     train_ratio: float,
     validation_ratio: float,
+    test_ratio: float,
 ) -> None:
     """Gather variable-group train/validation files into source/target files."""
     info = {
         "seed": seed,
         "train_ratio": train_ratio,
         "validation_ratio": validation_ratio,
+        "test_ratio": test_ratio,
         "splits": {},
         "roles": {},
     }
@@ -196,7 +201,10 @@ def gather_source_target_datasets(
             "category_sizes": [],
             "categorical_cardinalities": {},
         }
-        for split_name in ["train", "validation"]:
+        split_names = ["train", "validation"]
+        if test_ratio > 0:
+            split_names.append("test")
+        for split_name in split_names:
             values = _concat_group_split_files(
                 processed_dir,
                 group_names,
@@ -329,7 +337,7 @@ def cleanup_variable_group_processed_files(
 ) -> None:
     """Remove intermediate group-level processed files after final gather."""
     for group_name in group_names:
-        for split_name in ["train", "validation"]:
+        for split_name in ["train", "validation", "test"]:
             for suffix in ["", "_valid_value_mask"]:
                 path = processed_dir / f"{group_name}_{split_name}{suffix}.parquet"
                 if path.exists():
@@ -398,12 +406,7 @@ def _concat_group_split_files(
 
 def _validate_roles(roles: dict[str, Any], variable_groups: list[Any]) -> None:
     known_groups = {str(group) for group in variable_groups}
-    for role_name in ["target", "source"]:
-        groups = roles.get(role_name)
-        if role_name == "source" and groups is None:
-            continue
-        if role_name == "source" and groups == []:
-            continue
+    for role_name, groups in roles.items():
         if not isinstance(groups, list) or not groups:
             raise ValueError(f"variables.roles.{role_name} must be a non-empty list.")
 
@@ -413,11 +416,11 @@ def _validate_roles(roles: dict[str, Any], variable_groups: list[Any]) -> None:
 
 
 def _normalize_roles(roles: dict[str, Any]) -> dict[str, list[str]]:
-    normalized = {"target": [str(group) for group in roles["target"]]}
-    source_groups = roles.get("source")
-    if source_groups:
-        normalized["source"] = [str(group) for group in source_groups]
-    return normalized
+    return {
+        str(role_name): [str(group) for group in groups]
+        for role_name, groups in roles.items()
+        if groups
+    }
 
 
 def _resolve_path(path: str | Path | None, base_dir: Path) -> Path:

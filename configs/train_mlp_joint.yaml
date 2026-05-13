@@ -54,6 +54,6 @@ train:
 
 logging:
   log_every: 100
-  validate_every: 1000
+  validate_every: 100
   checkpoint_every: 1000
   save_best: true

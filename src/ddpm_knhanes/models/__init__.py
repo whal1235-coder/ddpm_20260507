@@ -6,6 +6,7 @@ from ddpm_knhanes.models.denoiser import (
     TransformerDenoiser,
 )
 from ddpm_knhanes.models.encoding import (
+    EDDISourceEncoder,
     OneHotFeatureEncoder,
     SourceTargetTabularTokenizer,
     TabularTransformerEmbedding,
@@ -13,6 +14,7 @@ from ddpm_knhanes.models.encoding import (
 )
 
 __all__ = [
+    "EDDISourceEncoder",
     "MLPDenoiser",
     "OneHotFeatureEncoder",
     "SinusoidalTimeEmbedding",

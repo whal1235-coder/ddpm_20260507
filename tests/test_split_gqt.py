@@ -100,9 +100,20 @@ class SplitGaussianQuantileTest(unittest.TestCase):
                         "identifiers.parquet",
                         "numerical_feature_flag.parquet",
                         "numerical_feature_value.parquet",
+                        "numerical_loss_mask.parquet",
                         "categorical_feature.parquet",
+                        "categorical_loss_mask.parquet",
                     ]:
                         self.assertTrue((output / branch / split / name).exists())
+
+            train_num_mask = pd.read_parquet(
+                output / "splits" / "train" / "numerical_loss_mask.parquet"
+            )
+            train_cat_mask = pd.read_parquet(
+                output / "splits" / "train" / "categorical_loss_mask.parquet"
+            )
+            self.assertEqual(train_num_mask.columns.tolist(), ["x"])
+            self.assertEqual(train_cat_mask.columns.tolist(), ["cat"])
 
 
 if __name__ == "__main__":

@@ -376,15 +376,11 @@ class ConditionalGaussianMultinomialDiffusion(nn.Module):
         noisy_cat = self._empty_cat(batch_size, device)
         log_cat_start = self._empty_cat(batch_size, device)
         if self.target_n_cat_features > 0:
-            if target_cat_mask is None and target_cat is not None and torch.any(target_cat < 0):
-                raise ValueError(
-                    "target_cat contains -1 missing values, so target_cat_mask is required."
-                )
             if target_cat_mask is not None and target_cat is not None:
-                invalid_missing = (target_cat < 0) & target_cat_mask.to(dtype=torch.bool)
+                invalid_missing = (target_cat == 0) & target_cat_mask.to(dtype=torch.bool)
                 if invalid_missing.any():
                     raise ValueError(
-                        "target_cat contains -1 values marked valid by target_cat_mask."
+                        "target_cat contains missing class 0 values marked valid by target_cat_mask."
                     )
             target_cat = self._safe_categorical_targets(target_cat)
             log_cat_start = self._index_to_log_onehot(target_cat).to(device=device)
@@ -542,7 +538,7 @@ class ConditionalGaussianMultinomialDiffusion(nn.Module):
 
         output = {"num": num}
         if self.target_n_cat_features > 0:
-            output["cat"] = self._log_onehot_to_index(log_cat)
+            output["cat"] = self._log_onehot_to_observed_index(log_cat)
         else:
             output["cat"] = torch.empty((batch_size, 0), device=device, dtype=torch.long)
         return output
@@ -793,10 +789,35 @@ class ConditionalGaussianMultinomialDiffusion(nn.Module):
                 f"Expected {self.target_n_cat_features} categorical features, "
                 f"got {target_cat.shape[1]}."
             )
-        safe = target_cat.long().clamp_min(0)
+        safe = target_cat.long()
+        if torch.any(safe < 0):
+            raise ValueError("target_cat contains negative categorical ids.")
         if torch.any(safe >= self.cat_class_sizes.view(1, -1)):
             raise ValueError("target_cat contains values outside configured class ranges.")
         return safe
+
+    def _log_onehot_to_observed_index(self, log_x: Tensor) -> Tensor:
+        output = torch.empty(
+            (log_x.shape[0], self.target_n_cat_features),
+            device=log_x.device,
+            dtype=torch.long,
+        )
+        for _, feature_indices, flat_indices, class_mask in self._iter_cat_groups():
+            grouped = self._gather_cat_group(
+                log_x,
+                flat_indices,
+                class_mask,
+                fill_value=float("-inf"),
+            )
+            grouped = grouped.clone()
+            grouped[:, :, 0] = float("-inf")
+            sampled = grouped.argmax(dim=2)
+            output[:, feature_indices] = torch.where(
+                sampled > 0,
+                sampled,
+                torch.ones_like(sampled),
+            )
+        return output
 
     def _validate_num(self, target_num: Tensor | None) -> Tensor:
         if target_num is None:

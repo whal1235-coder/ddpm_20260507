@@ -1,0 +1,34 @@
+data:
+  dataset_root: datasets/preprocessed/plain
+  source_datasets:
+    - questionnaire
+    - dietary
+  labels_path: datasets/derived/disease_labels.parquet
+
+output:
+  output_dir: outputs/disease_prediction/catboost
+
+train:
+  targets:
+    - diabetes
+    - hypertension
+    - dyslipidemia
+    - liver_disease
+    - hepatitis_b
+    - hepatitis_c
+    - kidney_disease
+    - anemia
+  threshold: 0.5
+
+model:
+  iterations: 10000
+  learning_rate: 0.03
+  depth: 6
+  loss_function: Logloss
+  eval_metric: PRAUC
+  auto_class_weights: Balanced
+  random_seed: 42
+  early_stopping_rounds: 100
+  task_type: CPU
+  thread_count: 16
+  verbose: 50

@@ -1,0 +1,61 @@
+seed: 42
+device: cuda
+output_dir: outputs/conditional_vae_eddi_github
+
+data:
+  dataset_root: datasets/preprocessed/gaussian_quantile
+  require_complete_target: true
+  condition:
+    role: source
+    datasets:
+      - questionnaire
+      - dietary
+  target:
+    role: target
+    dataset: disease_indicator
+
+model:
+  source_encoder:
+    type: eddi
+    variant: github
+    embedding_dim: 128
+    hidden_layers:
+      - 256
+      - 256
+    output_dim: 256
+    aggregation: sum
+  latent_dim: 128
+  encoder_hidden_layers:
+    - 512
+    - 512
+    - 256
+    - 256
+  prior_hidden_layers:
+    - 512
+    - 512
+    - 256
+    - 256
+  decoder_hidden_layers:
+    - 512
+    - 512
+    - 256
+    - 256
+  dropout: 0.1
+  activation: relu
+  batch_norm: true
+
+train:
+  batch_size: 4096
+  steps: 2000
+  learning_rate: 0.001
+  weight_decay: 0.0001
+  beta: 0.01
+  gradient_clip_norm: 1.0
+  num_workers: 0
+  mixed_precision: false
+
+logging:
+  log_every: 100
+  validate_every: 100
+  checkpoint_every: 1000
+  save_best: true

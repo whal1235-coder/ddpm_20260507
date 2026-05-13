@@ -20,7 +20,7 @@ In short:
 clean tabular data -> model-ready dataset
 ```
 
-Default outputs are written to `datasets/processed/`:
+Default outputs are written to `datasets/gaussian_quantile_transformed/default/`:
 
 ```text
 source_num_train.npy
@@ -59,7 +59,7 @@ needed to inverse-transform numerical columns back toward their original scale.
 names, categorical feature names, and categorical cardinalities as
 `category_sizes`.
 
-The default role mapping is configured in `configs/preprocess.yaml`:
+The default role mapping is configured in `configs/preprocess/all_plain.yaml`:
 
 ```yaml
 variables:

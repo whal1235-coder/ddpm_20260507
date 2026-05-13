@@ -1,0 +1,42 @@
+seed: 42
+device: cuda
+output_dir: outputs/partial_vae_mixed
+
+data:
+  dataset_root: datasets/preprocessed/gaussian_quantile
+  datasets:
+    - questionnaire
+    - dietary
+    - disease_indicator
+
+model:
+  token_dim: 1024
+  latent_dim: 1024
+  pnp_identity_dim: 10
+  token_hidden_layers:
+    - 1024
+    - 1024
+  encoder_hidden_layers:
+    - 1024
+    - 1024
+  decoder_hidden_layers:
+    - 1024
+    - 1024
+
+train:
+  batch_size: 1024
+  steps: 10000
+  learning_rate: 1e-4
+  weight_decay: 0.0
+  beta: 1.0
+  artificial_missing_probability: 0.3
+  reconstruction_mask: encoder_observed
+  gradient_clip_norm: 1.0
+  num_workers: 16
+  mixed_precision: true
+
+logging:
+  log_every: 10
+  validate_every: 100
+  checkpoint_every: 1000
+  save_best: true

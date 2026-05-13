@@ -1,0 +1,18 @@
+"""Train a transformer-based conditional DDPM from a YAML config."""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from scripts.train_ddpm.train_mlp import main
+
+
+if __name__ == "__main__":
+    if "--config" not in sys.argv:
+        sys.argv.extend(["--config", "configs/train/train_ddpm_transformer.yaml"])
+    main()

@@ -1,0 +1,62 @@
+seed: 42
+device: cuda
+output_dir: outputs/ddpm_transformer_eddi_source_large_joint
+
+data:
+  dataset_root: datasets/preprocessed/gaussian_quantile
+  require_complete_target: true
+  condition:
+    role: source
+    datasets:
+      - questionnaire
+      - dietary
+  target:
+    role: target
+    dataset: disease_indicator
+
+model:
+  type: transformer
+  attention_style: decoder_cross
+  source_tokenizer: eddi
+  source_kv_projection: layerwise
+  source_encoder:
+    type: eddi
+    embedding_dim: 256
+    hidden_layers:
+      - 8192
+      - 8192
+    output_dim: 2048
+  d_model: 2048
+  n_heads: 16
+  n_layers: 8
+  dim_feedforward: 8192
+  dropout: 0.1
+  activation: gelu
+
+diffusion:
+  num_timesteps: 1000
+  scheduler: cosine
+  gaussian_loss_type: mse
+  gaussian_parametrization: eps
+  multinomial_loss_type: vb_stochastic
+  categorical_parametrization: x0
+
+train:
+  batch_size: 1024
+  steps: 1000
+  learning_rate: 1e-6
+  weight_decay: 0.05
+  ema_rate: 0.9999
+  gradient_clip_norm: 1.0
+  num_workers: 16
+  mixed_precision: true
+  lr_scheduler:
+    type: cosine
+    warmup_steps: 100
+    min_learning_rate: 1e-7
+
+logging:
+  log_every: 10
+  validate_every: 100
+  checkpoint_every: 1000
+  save_best: true

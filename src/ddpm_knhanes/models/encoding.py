@@ -177,6 +177,312 @@ class TabularValueEncoder(nn.Module):
         return values
 
 
+class EDDISourceEncoder(nn.Module):
+    """Encode observed source features as a set of learnable feature tokens.
+
+    This follows the Partial VAE/EDDI idea: each observed feature becomes a token
+    carrying feature identity and value information. Numerical features use a
+    learned feature embedding multiplied by the value plus a feature-specific
+    additive bias when observed. A shared network maps tokens into a common
+    space, and a permutation-invariant pooling operation returns a fixed-size
+    condition vector.
+    """
+
+    def __init__(
+        self,
+        *,
+        role: str,
+        n_num_features: int,
+        category_sizes: Sequence[int],
+        embedding_dim: int,
+        hidden_layers: Sequence[int] = (),
+        output_dim: int,
+        aggregation: str = "sum",
+    ) -> None:
+        super().__init__()
+        role = role.strip()
+        if not role:
+            raise ValueError("role must not be blank.")
+        if n_num_features < 0:
+            raise ValueError("n_num_features must not be negative.")
+        if embedding_dim <= 0:
+            raise ValueError("embedding_dim must be positive.")
+        if output_dim <= 0:
+            raise ValueError("output_dim must be positive.")
+        aggregation = aggregation.lower()
+        if aggregation not in {"sum", "mean", "max"}:
+            raise ValueError("aggregation must be one of: sum, mean, max.")
+
+        self.role = role
+        self.n_num_features = int(n_num_features)
+        self.category_sizes = [int(size) for size in category_sizes]
+        if any(size <= 0 for size in self.category_sizes):
+            raise ValueError("All category sizes must be positive.")
+        self.n_cat_features = len(self.category_sizes)
+        self.embedding_dim = int(embedding_dim)
+        self._output_dim = int(output_dim)
+        self.aggregation = aggregation
+
+        if self.n_num_features > 0:
+            self.num_feature_embedding = nn.Embedding(
+                self.n_num_features,
+                self.embedding_dim,
+            )
+            self.num_feature_bias = nn.Parameter(
+                torch.empty(self.n_num_features, self.embedding_dim)
+            )
+        else:
+            self.num_feature_embedding = None
+            self.register_parameter("num_feature_bias", None)
+
+        self.max_n_classes = max(self.category_sizes, default=0)
+        if self.n_cat_features > 0:
+            self.cat_feature_embedding = nn.Embedding(
+                self.n_cat_features,
+                self.embedding_dim,
+            )
+            self.cat_value_embedding = nn.Parameter(
+                torch.empty(
+                    self.n_cat_features,
+                    self.max_n_classes,
+                    self.embedding_dim,
+                )
+            )
+            self.register_buffer(
+                "category_sizes_tensor",
+                torch.tensor(self.category_sizes, dtype=torch.long),
+            )
+        else:
+            self.cat_feature_embedding = None
+            self.cat_value_embedding = None
+            self.register_buffer(
+                "category_sizes_tensor",
+                torch.empty((0,), dtype=torch.long),
+            )
+
+        layers: list[nn.Module] = []
+        in_dim = self.embedding_dim
+        for hidden_dim in hidden_layers:
+            hidden_dim = int(hidden_dim)
+            if hidden_dim <= 0:
+                raise ValueError("hidden_layers must contain positive dimensions.")
+            layers.extend([nn.Linear(in_dim, hidden_dim), nn.ReLU()])
+            in_dim = hidden_dim
+        layers.append(nn.Linear(in_dim, self._output_dim))
+        self.token_network = nn.Sequential(*layers)
+        self.reset_parameters()
+
+    @property
+    def output_dim(self) -> int:
+        return self._output_dim
+
+    @property
+    def n_tokens(self) -> int:
+        return self.n_num_features + self.n_cat_features
+
+    def reset_parameters(self) -> None:
+        if self.num_feature_embedding is not None:
+            nn.init.normal_(self.num_feature_embedding.weight, std=0.02)
+        if self.num_feature_bias is not None:
+            nn.init.normal_(self.num_feature_bias, std=0.02)
+        if self.cat_feature_embedding is not None:
+            nn.init.normal_(self.cat_feature_embedding.weight, std=0.02)
+        if self.cat_value_embedding is not None:
+            nn.init.normal_(self.cat_value_embedding, std=0.02)
+
+    def _load_from_state_dict(
+        self,
+        state_dict,
+        prefix,
+        local_metadata,
+        strict,
+        missing_keys,
+        unexpected_keys,
+        error_msgs,
+    ) -> None:
+        bias_key = prefix + "num_feature_bias"
+        if self.num_feature_bias is not None and bias_key not in state_dict:
+            state_dict[bias_key] = torch.zeros_like(self.num_feature_bias)
+        super()._load_from_state_dict(
+            state_dict,
+            prefix,
+            local_metadata,
+            strict,
+            missing_keys,
+            unexpected_keys,
+            error_msgs,
+        )
+
+    def forward(
+        self,
+        num_features: Tensor | None,
+        cat_features: Tensor | None,
+        num_mask: Tensor | None,
+        cat_mask: Tensor | None,
+    ) -> Tensor:
+        encoded_tokens, masks = self.encode_tokens(
+            num_features=num_features,
+            cat_features=cat_features,
+            num_mask=num_mask,
+            cat_mask=cat_mask,
+        )
+
+        if self.aggregation == "sum":
+            return encoded_tokens.sum(dim=1)
+        if self.aggregation == "mean":
+            denominator = masks.sum(dim=1, keepdim=True).clamp_min(1.0)
+            return encoded_tokens.sum(dim=1) / denominator
+
+        masked_tokens = encoded_tokens.masked_fill(masks.unsqueeze(-1) == 0, -torch.inf)
+        pooled = masked_tokens.max(dim=1).values
+        return torch.where(torch.isfinite(pooled), pooled, torch.zeros_like(pooled))
+
+    def encode_tokens(
+        self,
+        *,
+        num_features: Tensor | None,
+        cat_features: Tensor | None,
+        num_mask: Tensor | None,
+        cat_mask: Tensor | None,
+    ) -> tuple[Tensor, Tensor]:
+        if self.n_num_features == 0 and self.n_cat_features == 0:
+            raise ValueError("At least one numerical or categorical feature is required.")
+
+        _infer_batch_size(num_features, cat_features, num_mask, cat_mask)
+        device = _infer_device(num_features, cat_features, num_mask, cat_mask)
+        token_groups = []
+        mask_groups = []
+
+        if self.n_num_features > 0:
+            num_values = self._validate_role_matrix(
+                num_features,
+                name="num_features",
+                expected_features=self.n_num_features,
+            ).to(dtype=torch.float32)
+            num_mask_values = self._validate_role_matrix(
+                num_mask,
+                name="num_mask",
+                expected_features=self.n_num_features,
+            ).to(dtype=torch.float32).clamp(0.0, 1.0)
+            feature_ids = torch.arange(self.n_num_features, device=device)
+            feature_tokens = self.num_feature_embedding(feature_ids)
+            feature_bias = self.num_feature_bias[feature_ids]
+            num_tokens = num_values.unsqueeze(-1) * feature_tokens.unsqueeze(0)
+            num_tokens = (
+                num_tokens
+                + num_mask_values.unsqueeze(-1) * feature_bias.unsqueeze(0)
+            )
+            token_groups.append(num_tokens)
+            mask_groups.append(num_mask_values)
+
+        if self.n_cat_features > 0:
+            cat_values = self._validate_role_matrix(
+                cat_features,
+                name="cat_features",
+                expected_features=self.n_cat_features,
+            ).long()
+            cat_mask_values = self._validate_role_matrix(
+                cat_mask,
+                name="cat_mask",
+                expected_features=self.n_cat_features,
+            ).to(dtype=torch.float32).clamp(0.0, 1.0)
+            self._validate_cat_range(cat_values)
+            feature_ids = torch.arange(self.n_cat_features, device=device)
+            feature_tokens = self.cat_feature_embedding(feature_ids)
+            safe_values = cat_values.clamp_min(0)
+            cat_value_tokens = self.cat_value_embedding[
+                feature_ids.unsqueeze(0),
+                safe_values,
+            ]
+            cat_tokens = feature_tokens.unsqueeze(0) + cat_value_tokens
+            valid_cat = (cat_values >= 0).to(dtype=torch.float32) * cat_mask_values
+            token_groups.append(cat_tokens)
+            mask_groups.append(valid_cat)
+
+        tokens = torch.cat(token_groups, dim=1)
+        masks = torch.cat(mask_groups, dim=1)
+        encoded_tokens = self.token_network(tokens)
+        encoded_tokens = encoded_tokens * masks.unsqueeze(-1)
+        return encoded_tokens, masks
+
+    def _validate_cat_range(self, values: Tensor) -> None:
+        if torch.any(values < -1):
+            raise ValueError("Categorical values must be -1 or non-negative class ids.")
+        if self.n_cat_features == 0:
+            return
+        valid = values >= 0
+        if not valid.any():
+            return
+        sizes = self.category_sizes_tensor.to(device=values.device).unsqueeze(0)
+        if torch.any(values[valid] >= sizes.expand_as(values)[valid]):
+            raise ValueError("Categorical values exceed their feature cardinality.")
+
+    def _validate_role_matrix(
+        self,
+        values: Tensor | None,
+        name: str,
+        expected_features: int,
+    ) -> Tensor:
+        if values is None:
+            raise ValueError(
+                f"{self.role}.{name} must not be None when its features exist."
+            )
+        if values.ndim != 2:
+            raise ValueError(f"{self.role}.{name} must have shape (batch, features).")
+        if values.shape[1] != expected_features:
+            raise ValueError(
+                f"Expected {self.role}.{name} to have {expected_features} features, "
+                f"got {values.shape[1]}."
+        )
+        return values
+
+
+class EDDISourceTokenEncoder(EDDISourceEncoder):
+    """Return EDDI source feature embeddings as per-feature tokens.
+
+    This shares the MLP EDDI source encoder's feature/value tokenization and
+    shared token network, but leaves pooling to the downstream attention module.
+    """
+
+    def __init__(
+        self,
+        *,
+        role: str,
+        n_num_features: int,
+        category_sizes: Sequence[int],
+        embedding_dim: int,
+        hidden_layers: Sequence[int] = (),
+        output_dim: int,
+    ) -> None:
+        super().__init__(
+            role=role,
+            n_num_features=n_num_features,
+            category_sizes=category_sizes,
+            embedding_dim=embedding_dim,
+            hidden_layers=hidden_layers,
+            output_dim=output_dim,
+            aggregation="sum",
+        )
+
+    def forward(
+        self,
+        num_features: Tensor | None,
+        cat_features: Tensor | None,
+        num_mask: Tensor | None,
+        cat_mask: Tensor | None,
+    ) -> dict[str, Tensor]:
+        source_tokens, source_mask = self.encode_tokens(
+            num_features=num_features,
+            cat_features=cat_features,
+            num_mask=num_mask,
+            cat_mask=cat_mask,
+        )
+        return {
+            "source_tokens": source_tokens,
+            "source_mask": source_mask.to(dtype=torch.bool),
+        }
+
+
 def _infer_batch_size(*values: Tensor | None) -> int:
     batch_sizes = [int(value.shape[0]) for value in values if value is not None]
     if not batch_sizes:
@@ -194,12 +500,17 @@ def _infer_device(*values: Tensor | None) -> torch.device:
 
 
 class SourceTargetTabularTokenizer(nn.Module):
-    """Tokenize source and target tabular values for a batch-first transformer.
+    """Tokenize source and target tabular values for a decoder-style transformer.
 
-    Token order is ``source_num | target_num | source_cat | target_cat``. The
-    output has shape ``(batch, n_tokens, d_model)``. Categorical embeddings share
-    one padded table with shape ``(n_cat_features, max_n_classes + 1, d_model)``;
-    each feature uses its cardinality as the missing-class index.
+    Source tokens are ordered ``source_num | source_cat`` and target tokens are
+    ordered ``target_num | target_cat``. Numerical features use explicit
+    feature-wise value and identifier embeddings:
+
+    ``token_i = value_i * value_embedding_i + valid_mask_i * identifier_i``.
+
+    Categorical features use one padded embedding table with shape
+    ``(n_cat_features, max_n_classes + 1, d_model)``. Each feature uses its own
+    cardinality as the tokenizer-only missing-class index.
     """
 
     def __init__(
@@ -223,6 +534,8 @@ class SourceTargetTabularTokenizer(nn.Module):
         self.target_n_num_features = int(target_n_num_features)
         self.source_category_sizes = [int(size) for size in source_category_sizes]
         self.target_category_sizes = [int(size) for size in target_category_sizes]
+        self.source_n_cat_features = len(self.source_category_sizes)
+        self.target_n_cat_features = len(self.target_category_sizes)
         self.category_sizes = self.source_category_sizes + self.target_category_sizes
         if any(size <= 0 for size in self.category_sizes):
             raise ValueError("All category sizes must be positive.")
@@ -241,17 +554,18 @@ class SourceTargetTabularTokenizer(nn.Module):
         self.max_n_classes = max(self.category_sizes, default=0)
         self.categorical_table_size = self.max_n_classes + 1 if self.n_cat_features else 0
 
-        if self.n_num_features > 0:
-            self.numerical_value_projection = nn.Linear(1, self.d_model)
-            self.numerical_feature_embedding = nn.Embedding(
-                self.n_num_features,
-                self.d_model,
+        if self.n_num_features:
+            self.numerical_value_embedding = nn.Parameter(
+                torch.empty(self.n_num_features, self.d_model)
+            )
+            self.numerical_identifier_embedding = nn.Parameter(
+                torch.empty(self.n_num_features, self.d_model)
             )
         else:
-            self.numerical_value_projection = None
-            self.numerical_feature_embedding = None
+            self.register_parameter("numerical_value_embedding", None)
+            self.register_parameter("numerical_identifier_embedding", None)
 
-        if self.n_cat_features > 0:
+        if self.n_cat_features:
             self.categorical_embedding = nn.Parameter(
                 torch.empty(
                     self.n_cat_features,
@@ -262,39 +576,18 @@ class SourceTargetTabularTokenizer(nn.Module):
         else:
             self.register_parameter("categorical_embedding", None)
 
-        self.role_embedding = nn.Embedding(2, self.d_model)
-        self.kind_embedding = nn.Embedding(2, self.d_model)
-        self.mask_embedding = nn.Embedding(2, self.d_model)
-
-        role_ids = (
-            [0] * self.source_n_num_features
-            + [1] * self.target_n_num_features
-            + [0] * len(self.source_category_sizes)
-            + [1] * len(self.target_category_sizes)
-        )
-        kind_ids = (
-            [0] * self.source_n_num_features
-            + [0] * self.target_n_num_features
-            + [1] * len(self.source_category_sizes)
-            + [1] * len(self.target_category_sizes)
-        )
-        self.register_buffer("token_role_ids", torch.tensor(role_ids, dtype=torch.long))
-        self.register_buffer("token_kind_ids", torch.tensor(kind_ids, dtype=torch.long))
         self.reset_parameters()
 
     def reset_parameters(self) -> None:
         if (
-            self.numerical_value_projection is not None
-            and self.numerical_feature_embedding is not None
+            self.numerical_value_embedding is not None
+            and self.numerical_identifier_embedding is not None
         ):
-            self.numerical_value_projection.reset_parameters()
-            nn.init.normal_(self.numerical_feature_embedding.weight, std=0.02)
+            nn.init.uniform_(self.numerical_value_embedding, -1.0, 1.0)
+            nn.init.uniform_(self.numerical_identifier_embedding, -1.0, 1.0)
         if self.categorical_embedding is not None:
             bound = 1 / self.d_model**0.5
             nn.init.uniform_(self.categorical_embedding, -bound, bound)
-        nn.init.normal_(self.role_embedding.weight, std=0.02)
-        nn.init.normal_(self.kind_embedding.weight, std=0.02)
-        nn.init.normal_(self.mask_embedding.weight, std=0.02)
 
     def forward(
         self,
@@ -307,7 +600,7 @@ class SourceTargetTabularTokenizer(nn.Module):
         target_cat: Tensor | None,
         target_num_mask: Tensor | None,
         target_cat_mask: Tensor | None,
-    ) -> Tensor:
+    ) -> dict[str, Tensor]:
         batch_size = _infer_batch_size(
             source_num,
             source_cat,
@@ -329,193 +622,157 @@ class SourceTargetTabularTokenizer(nn.Module):
             target_cat_mask,
         )
 
-        num_values, num_mask = self._concat_numerical(
+        source_num_tokens, source_num_mask_values = self._tokenize_numerical(
             source_num,
-            target_num,
             source_num_mask,
+            name="source_num",
+            mask_name="source_num_mask",
+            n_features=self.source_n_num_features,
+            feature_offset=0,
+            batch_size=batch_size,
+            device=device,
+        )
+        target_num_tokens, target_num_mask_values = self._tokenize_numerical(
+            target_num,
             target_num_mask,
-            batch_size,
-            device,
+            name="target_num",
+            mask_name="target_num_mask",
+            n_features=self.target_n_num_features,
+            feature_offset=self.source_n_num_features,
+            batch_size=batch_size,
+            device=device,
         )
-        cat_values, cat_mask = self._concat_categorical(
+        source_cat_tokens, source_cat_mask_values = self._tokenize_categorical(
             source_cat,
-            target_cat,
             source_cat_mask,
+            name="source_cat",
+            mask_name="source_cat_mask",
+            n_features=self.source_n_cat_features,
+            feature_offset=0,
+            batch_size=batch_size,
+            device=device,
+        )
+        target_cat_tokens, target_cat_mask_values = self._tokenize_categorical(
+            target_cat,
             target_cat_mask,
-            batch_size,
-            device,
+            name="target_cat",
+            mask_name="target_cat_mask",
+            n_features=self.target_n_cat_features,
+            feature_offset=self.source_n_cat_features,
+            batch_size=batch_size,
+            device=device,
         )
 
-        if self.n_num_features == 0:
-            num_tokens = torch.empty(
-                (batch_size, 0, self.d_model),
-                device=device,
-                dtype=torch.float32,
-            )
-            num_mask_values = torch.empty((batch_size, 0), device=device, dtype=torch.long)
-        else:
-            valid_num = num_mask.to(dtype=torch.float32).clamp(0.0, 1.0)
-            num_tokens = self.numerical_value_projection(
-                num_values.to(dtype=torch.float32).unsqueeze(2)
-            )
-            num_tokens = num_tokens * valid_num.unsqueeze(2)
-            feature_ids = torch.arange(self.n_num_features, device=device)
-            num_tokens = num_tokens + self.numerical_feature_embedding(
-                feature_ids,
-            ).unsqueeze(0)
-            num_mask_values = num_mask.to(dtype=torch.long)
-
-        if self.n_cat_features == 0:
-            cat_tokens = torch.empty(
-                (batch_size, 0, self.d_model),
-                device=device,
-                dtype=torch.float32,
-            )
-            cat_mask_values = torch.empty((batch_size, 0), device=device, dtype=torch.long)
-        else:
-            cat_values = cat_values.long()
-            if torch.any(cat_values < -1):
-                raise ValueError("Categorical values must be -1 or non-negative class ids.")
-            missing_index = self.category_sizes_tensor.view(1, -1)
-            safe_cat = torch.where(cat_values >= 0, cat_values, missing_index)
-            valid_cat = cat_values >= 0
-            allowed = safe_cat < self.category_sizes_tensor.view(1, -1)
-            if torch.any(valid_cat & ~allowed):
-                raise ValueError("Categorical values contain ids outside class ranges.")
-            embedding_table = self.categorical_embedding.unsqueeze(0).expand(
-                batch_size,
-                -1,
-                -1,
-                -1,
-            )
-            gather_index = safe_cat.unsqueeze(2).unsqueeze(3).expand(
-                -1,
-                -1,
-                1,
-                self.d_model,
-            )
-            cat_tokens = embedding_table.gather(2, gather_index).squeeze(2)
-            cat_mask_values = cat_mask.to(dtype=torch.long)
-
-        n_source_cat = len(self.source_category_sizes)
-        source_num_tokens = num_tokens[:, : self.source_n_num_features]
-        target_num_tokens = num_tokens[:, self.source_n_num_features :]
-        source_num_mask_values = num_mask_values[:, : self.source_n_num_features]
-        target_num_mask_values = num_mask_values[:, self.source_n_num_features :]
-        source_cat_tokens = cat_tokens[:, :n_source_cat]
-        target_cat_tokens = cat_tokens[:, n_source_cat:]
-        source_cat_mask_values = cat_mask_values[:, :n_source_cat]
-        target_cat_mask_values = cat_mask_values[:, n_source_cat:]
-
-        tokens = torch.cat(
-            [source_num_tokens, target_num_tokens, source_cat_tokens, target_cat_tokens],
+        source_tokens = torch.cat([source_num_tokens, source_cat_tokens], dim=1)
+        target_tokens = torch.cat([target_num_tokens, target_cat_tokens], dim=1)
+        source_mask = torch.cat(
+            [source_num_mask_values, source_cat_mask_values],
             dim=1,
-        )
-        mask_values = torch.cat(
-            [
-                source_num_mask_values,
-                target_num_mask_values,
-                source_cat_mask_values,
-                target_cat_mask_values,
-            ],
+        ).clamp(0.0, 1.0)
+        target_mask = torch.cat(
+            [target_num_mask_values, target_cat_mask_values],
             dim=1,
-        ).clamp(0, 1)
-        tokens = tokens + self.role_embedding(self.token_role_ids).unsqueeze(0)
-        tokens = tokens + self.kind_embedding(self.token_kind_ids).unsqueeze(0)
-        tokens = tokens + self.mask_embedding(mask_values)
-        return tokens
+        ).clamp(0.0, 1.0)
+        return {
+            "source_tokens": source_tokens,
+            "source_mask": source_mask,
+            "target_tokens": target_tokens,
+            "target_mask": target_mask,
+        }
 
-    def _concat_numerical(
+    def _tokenize_numerical(
         self,
-        source_num: Tensor | None,
-        target_num: Tensor | None,
-        source_num_mask: Tensor | None,
-        target_num_mask: Tensor | None,
+        values: Tensor | None,
+        mask: Tensor | None,
+        *,
+        name: str,
+        mask_name: str,
+        n_features: int,
+        feature_offset: int,
         batch_size: int,
         device: torch.device,
     ) -> tuple[Tensor, Tensor]:
-        values = []
-        masks = []
-        if self.source_n_num_features > 0:
-            values.append(
-                _validate_optional_matrix(
-                    source_num,
-                    "source_num",
-                    self.source_n_num_features,
-                )
-            )
-            masks.append(
-                _validate_optional_matrix(
-                    source_num_mask,
-                    "source_num_mask",
-                    self.source_n_num_features,
-                )
-            )
-        if self.target_n_num_features > 0:
-            values.append(
-                _validate_optional_matrix(
-                    target_num,
-                    "target_num",
-                    self.target_n_num_features,
-                )
-            )
-            masks.append(
-                _validate_optional_matrix(
-                    target_num_mask,
-                    "target_num_mask",
-                    self.target_n_num_features,
-                )
-            )
-        if not values:
-            empty = torch.empty((batch_size, 0), device=device)
-            return empty, empty
-        return torch.cat(values, dim=1), torch.cat(masks, dim=1)
+        if n_features == 0:
+            return self._empty_tokens(batch_size, device), self._empty_mask(batch_size, device)
+        if (
+            self.numerical_value_embedding is None
+            or self.numerical_identifier_embedding is None
+        ):
+            raise ValueError("Numerical embeddings are not initialized.")
+        values = _validate_optional_matrix(values, name, n_features).to(
+            device=device,
+            dtype=self.numerical_value_embedding.dtype,
+        )
+        mask_values = _validate_optional_matrix(mask, mask_name, n_features).to(
+            device=device,
+            dtype=self.numerical_value_embedding.dtype,
+        ).clamp(0.0, 1.0)
+        feature_slice = slice(feature_offset, feature_offset + n_features)
+        value_embedding = self.numerical_value_embedding[feature_slice].unsqueeze(0)
+        identifier_embedding = self.numerical_identifier_embedding[
+            feature_slice
+        ].unsqueeze(0)
+        tokens = values.unsqueeze(2) * value_embedding
+        tokens = tokens + mask_values.unsqueeze(2) * identifier_embedding
+        return tokens, mask_values
 
-    def _concat_categorical(
+    def _tokenize_categorical(
         self,
-        source_cat: Tensor | None,
-        target_cat: Tensor | None,
-        source_cat_mask: Tensor | None,
-        target_cat_mask: Tensor | None,
+        values: Tensor | None,
+        mask: Tensor | None,
+        *,
+        name: str,
+        mask_name: str,
+        n_features: int,
+        feature_offset: int,
         batch_size: int,
         device: torch.device,
     ) -> tuple[Tensor, Tensor]:
-        values = []
-        masks = []
-        if self.source_category_sizes:
-            values.append(
-                _validate_optional_matrix(
-                    source_cat,
-                    "source_cat",
-                    len(self.source_category_sizes),
-                )
-            )
-            masks.append(
-                _validate_optional_matrix(
-                    source_cat_mask,
-                    "source_cat_mask",
-                    len(self.source_category_sizes),
-                )
-            )
-        if self.target_category_sizes:
-            values.append(
-                _validate_optional_matrix(
-                    target_cat,
-                    "target_cat",
-                    len(self.target_category_sizes),
-                )
-            )
-            masks.append(
-                _validate_optional_matrix(
-                    target_cat_mask,
-                    "target_cat_mask",
-                    len(self.target_category_sizes),
-                )
-            )
-        if not values:
-            empty = torch.empty((batch_size, 0), device=device)
-            return empty, empty
-        return torch.cat(values, dim=1), torch.cat(masks, dim=1)
+        if n_features == 0:
+            return self._empty_tokens(batch_size, device), self._empty_mask(batch_size, device)
+        if self.categorical_embedding is None:
+            raise ValueError("Categorical embeddings are not initialized.")
+        values = _validate_optional_matrix(values, name, n_features).to(
+            device=device,
+            dtype=torch.long,
+        )
+        mask_values = _validate_optional_matrix(mask, mask_name, n_features).to(
+            device=device,
+            dtype=torch.float32,
+        ).clamp(0.0, 1.0)
+        category_sizes = self.category_sizes_tensor[
+            feature_offset : feature_offset + n_features
+        ].to(device=device)
+        valid = mask_values.to(dtype=torch.bool)
+        invalid_valid_values = valid & (
+            (values < 0) | (values >= category_sizes.view(1, -1))
+        )
+        if torch.any(invalid_valid_values):
+            raise ValueError(f"{name} contains valid categorical ids outside class ranges.")
+        missing_index = category_sizes.view(1, -1)
+        safe_values = torch.where(valid, values, missing_index)
+        embedding_table = self.categorical_embedding[
+            feature_offset : feature_offset + n_features
+        ].unsqueeze(0).expand(batch_size, -1, -1, -1)
+        gather_index = safe_values.unsqueeze(2).unsqueeze(3).expand(
+            -1,
+            -1,
+            1,
+            self.d_model,
+        )
+        tokens = embedding_table.gather(2, gather_index).squeeze(2)
+        return tokens, mask_values
+
+    def _empty_tokens(self, batch_size: int, device: torch.device) -> Tensor:
+        return torch.empty(
+            (batch_size, 0, self.d_model),
+            device=device,
+            dtype=torch.float32,
+        )
+
+    @staticmethod
+    def _empty_mask(batch_size: int, device: torch.device) -> Tensor:
+        return torch.empty((batch_size, 0), device=device, dtype=torch.float32)
 
 
 def _validate_optional_matrix(

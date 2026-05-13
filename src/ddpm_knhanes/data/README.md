@@ -20,7 +20,7 @@ In short:
 clean tabular data -> model-ready dataset
 ```
 
-Default outputs are written to `datasets/processed/`:
+Default outputs are written to `datasets/gaussian_quantile_transformed/default/`:
 
 ```text
 source_num_train.npy
@@ -46,8 +46,9 @@ info.json
 
 For each role, numerical and categorical features are saved separately. The
 categorical arrays contain integer class ids, not one-hot vectors. Missing
-categorical values remain `-1`; missing numerical values remain `0.0`. The
-matching mask arrays use `1` for valid values and `0` for missing values.
+categorical values are class `0`, observed values are `1..n_class`, and missing
+numerical values remain `0.0`. The matching mask arrays use `1` for valid
+values and `0` for missing values.
 
 Numerical columns are fit with a Gaussian quantile transformer using training
 rows where the corresponding valid-value mask is `1`.
@@ -56,10 +57,10 @@ The `.joblib` files store the fitted per-column Gaussian quantile transformers
 needed to inverse-transform numerical columns back toward their original scale.
 
 `info.json` stores the final source/target schema, including numerical feature
-names, categorical feature names, and categorical cardinalities as
-`category_sizes`.
+names, categorical feature names, and observed categorical cardinalities as
+`category_sizes`. `category_sizes` excludes categorical missing class `0`.
 
-The default role mapping is configured in `configs/preprocess.yaml`:
+The default role mapping is configured in `configs/preprocess/all_plain.yaml`:
 
 ```yaml
 variables:

@@ -1,0 +1,38 @@
+input:
+  data_path: datasets/harmonized/knhanes/harmonized_data.parquet
+  variable_dictionary_path: datasets/harmonized/knhanes/variable_dictionary.csv
+  value_dictionary_path: datasets/harmonized/knhanes/value_dictionary.csv
+
+variables:
+  variables_path_template: datasets/raw/{variable}_variables.txt
+  datasets:
+    - name: anemia
+      groups: [anemia]
+    - name: blood_test
+      groups: [blood_test]
+    - name: diabetes
+      groups: [diabetes]
+    - name: dietary
+      groups: [dietary]
+    - name: disease_indicator
+      groups: [disease_indicator]
+    - name: dyslipidemia
+      groups: [dyslipidemia]
+    - name: hepatitis_b
+      groups: [hepatitis_b]
+    - name: hepatitis_c
+      groups: [hepatitis_c]
+    - name: hypertension
+      groups: [hypertension]
+    - name: kidney_disease
+      groups: [kidney_disease]
+    - name: liver_disease
+      groups: [liver_disease]
+    - name: questionnaire
+      groups: [questionnaire]
+    - name: urine_test
+      groups: [urine_test]
+
+output:
+  root_dir: datasets/preprocessed/gaussian_quantile
+  overwrite: true

@@ -18,7 +18,7 @@ from ddpm_knhanes.preprocessing.variables import (
 
 
 DEFAULT_SAS_ENCODINGS = (None, "cp949", "euc-kr", "utf-8")
-CAT_MISSING_VALUE = -1
+CAT_MISSING_VALUE = 0
 NUM_MISSING_VALUE = 0.0
 
 
@@ -209,7 +209,7 @@ def _encode_categorical(
     if len(set(class_codes)) != len(class_codes):
         raise ValueError(f"Categorical classes contain duplicate values: {classes}")
 
-    class_to_index = {code: index for index, code in enumerate(class_codes)}
+    class_to_index = {code: index + 1 for index, code in enumerate(class_codes)}
     flag_codes = {
         code
         for flag in flags
@@ -283,6 +283,11 @@ def _write_group_info(
         "mask_n_rows": int(len(valid_value_mask)),
         "mask_n_columns": int(len(valid_value_mask.columns)),
         "categorical_missing_value": CAT_MISSING_VALUE,
+        "categorical_encoding": (
+            "0 encodes missing/flagged/skipped values; positive ids 1..n_class "
+            "encode observed metadata classes. categorical_cardinalities excludes "
+            "the missing class."
+        ),
         "numerical_missing_value": NUM_MISSING_VALUE,
         "valid_value_mask_valid": 1,
         "valid_value_mask_missing": 0,
